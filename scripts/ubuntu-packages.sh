@@ -452,7 +452,7 @@ fetch_file() {
       echo cache >"$results/$name"
       return 0
     fi
-    say "$name in the cache $problem. The cache holds a file that does not match the lock, so the job stops here. To recover, change the version in the cache key of the workflow's cache steps (for example ubuntu-packages-v1 to ubuntu-packages-v2) in a pull request: its runs start with an empty cache, and once it is merged, the next run on main saves a new one."
+    say "$name in the cache $problem. The cache holds a file that does not match the lock, so the job stops here. To recover, delete every cache entry whose key starts with ubuntu-packages- (on the repository's Actions page, under Caches, or with GitHub's REST API), because a run on main that restored a tampered entry may also have saved entries under keys not used yet, and change the version in the cache key of the workflow's cache steps (for example ubuntu-packages-v1 to ubuntu-packages-v2) in a pull request: its runs start with an empty cache, and once it is merged, the next run on main saves a new one."
     return 1
   fi
   if [ "$stall_seconds" -lt 20 ]; then connect_seconds=$stall_seconds; else connect_seconds=20; fi
