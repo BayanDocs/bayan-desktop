@@ -376,7 +376,7 @@ class Fetch(unittest.TestCase):
         result = self.fetch(snapshot="serve", launchpad="serve", archive="serve")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f"{PACKAGES[0].file} in the cache has the SHA-256 {hashlib.sha256(bad).hexdigest()}, but the lock pins {PACKAGES[0].sha256}", result.stderr)
-        self.assertIn("delete every cache entry whose key starts with ubuntu-packages-", result.stderr)
+        self.assertIn("delete every cache entry of the repository", result.stderr)
         self.assertIn("change the version in the cache key", result.stderr)
         self.assertNotIn(PACKAGES[0].file, [name for _, name in self.server.requests])
         self.assertEqual((self.cache / PACKAGES[0].file).read_bytes(), bad)  # left as it was, for whoever investigates

@@ -43,8 +43,8 @@ jobs:
   # against the lock, and nothing else, to the Linux jobs as a workflow artifact kept for a day (anyone signed in to GitHub can download a
   # public repository's artifacts; these are Ubuntu's own package files). Each Linux job checks every file again against the lock of its
   # own checkout before dpkg sees any of them, which keeps a file that does not match the lock out of the installation even if a planted
-  # cache entry took this job over. The cache's key changes with the lock. To throw a bad cache away, delete every cache entry whose key
-  # starts with ubuntu-packages- (a run on main that restored a tampered entry may have saved others, under keys not used yet) and change
+  # cache entry took this job over. The cache's key changes with the lock. To throw a bad cache away, delete every cache entry of the
+  # repository (a run on main that restored a tampered entry may have saved others, under other keys not used yet) and change
   # ubuntu-packages-v1 in both keys here and in both of codeql.yml's, as fetch's message says.
   ubuntu-packages:
     name: Linux · Ubuntu package files
