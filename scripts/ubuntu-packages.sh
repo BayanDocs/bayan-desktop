@@ -15,8 +15,9 @@
 #   fetch    For CI, before the install: puts every file of the lock into a folder, which CI keeps in its cache. A file already there is
 #            checked against the lock's size and SHA-256, and one that does not match stops the job. A missing file is downloaded from
 #            the snapshot at the lock's date, else from Launchpad's librarian, else from the live archive: over HTTPS only, redirects
-#            included, each download with time limits. The next source is tried only after a failed download, never after a size or
-#            SHA-256 mismatch, which stops the job. A file is moved into the folder only after its check; several download at a time.
+#            included, each download with time limits and never larger than the lock's size of the file. The next source is tried only
+#            after a failed download, never after a size or SHA-256 mismatch, which stops the job. A file is moved into the folder only
+#            after its check; several download at a time.
 #   install  For CI, after the cache is saved: checks every file again, replays the plan with dpkg (a run of unpack steps as one
 #            `dpkg --unpack`, a run of configure steps as one `dpkg --configure`), without apt and without network, ends with
 #            `dpkg --configure --pending`, checks that `dpkg --audit` reports nothing and that every locked package is installed at its
@@ -463,9 +464,18 @@ fetch_file() {
     host=${url#https://}
     host=${host%%/*}
     rm -f "$partial/$name"
-    if curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent --show-error --location --max-redirs 5 \
+    # --max-filesize: curl refuses a response that announces more bytes than the lock pins, and stops one that grows past them, with
+    # its exit code 63, so that no source can make it write more than the file. It checks the size of every response that has a body,
+    # error pages and redirects included, before --fail looks at the status, so the HTTP status that --write-out prints tells a file
+    # that is too large (a 2xx response) from a larger error page or redirect, which is no file at all and so a failed download.
+    if code=$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent --show-error --location --max-redirs 5 \
       --connect-timeout "$connect_seconds" --speed-limit 1024 --speed-time "$stall_seconds" --max-time 300 \
-      --output "$partial/$name" "$url" 2>"$partial/$name.error"; then
+      --max-filesize "$size" --write-out '%{http_code}' --output "$partial/$name" "$url" 2>"$partial/$name.error"); then
+      status=0
+    else
+      status=$?
+    fi
+    if [ "$status" -eq 0 ]; then
       if problem=$(file_problem "$partial/$name" "$size" "$sha"); then
         mv "$partial/$name" "$folder/$name"
         echo "$source" >"$results/$name"
@@ -476,6 +486,15 @@ fetch_file() {
       return 1
     fi
     error=$(tr '\n' ' ' <"$partial/$name.error" | sed 's/ *$//')
+    if [ "$status" -eq 63 ]; then
+      case $code in
+        2??)
+          say "$name from $url has more than the $size bytes that the lock pins, so curl stopped the download there ($error). It may have been tampered with, so no other source is tried and the job stops here."
+          return 1
+          ;;
+      esac
+      error="$error, on a response with the HTTP status $code, which is not the file"
+    fi
     errors="$errors; $url: $error"
     if [ "$source" != archive ]; then
       say "$name: could not download from $url ($error); trying the next source"

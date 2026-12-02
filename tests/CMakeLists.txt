@@ -143,7 +143,8 @@ set_tests_properties(supply_chain.ubuntu_packages_lock PROPERTIES
   ENVIRONMENT "BAYAN_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
   TIMEOUT 60)
 # scripts/ubuntu-packages.sh itself, on Linux, where CI runs it: its fetch command against a local HTTPS server (sources tried in order,
-# stalls, mismatches, redirects to http://, the cache), and the checks of its lock command with a stand-in for Docker. Needs curl and openssl.
+# stalls, mismatches, files larger than the lock's size, redirects to http://, the cache), the checks of its install command with stand-ins
+# for dpkg, and the checks of its lock command with a stand-in for Docker. Needs curl and openssl.
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
   add_test(NAME supply_chain.ubuntu_packages_script COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/ubuntu-packages/test_script.py")
   set_tests_properties(supply_chain.ubuntu_packages_script PROPERTIES
