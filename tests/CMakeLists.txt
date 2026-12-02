@@ -137,13 +137,16 @@ add_test(NAME supply_chain.qt_release_age COMMAND Python3::Interpreter "${PROJEC
 set_tests_properties(supply_chain.qt_release_age PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
 # The Ubuntu packages of the Linux CI jobs (X-005): deps/ubuntu-packages.lock is well formed, its snapshot date is not before its base image
-# was created, it configures every package it unpacks, and every job that installs it runs in its base image, and no workflow runs apt.
+# was created, it configures every package it unpacks, and every job that installs it runs in its base image, and no workflow runs apt;
+# no job that installs it unpacks a cache, CodeQL's own included, the jobs that unpack one run without a container and may only read, and
+# every required check that needs such a job, directly or through other jobs, fails, rather than being skipped, when it failed (FU-31).
 add_test(NAME supply_chain.ubuntu_packages_lock COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/ubuntu-packages/test_lock.py")
 set_tests_properties(supply_chain.ubuntu_packages_lock PROPERTIES
   ENVIRONMENT "BAYAN_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
   TIMEOUT 60)
 # scripts/ubuntu-packages.sh itself, on Linux, where CI runs it: its fetch command against a local HTTPS server (sources tried in order,
-# stalls, mismatches, redirects to http://, the cache), and the checks of its lock command with a stand-in for Docker. Needs curl and openssl.
+# stalls, mismatches, files larger than the lock's size, redirects to http://, the cache), the checks of its install command with stand-ins
+# for dpkg, and the checks of its lock command with a stand-in for Docker. Needs curl and openssl.
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
   add_test(NAME supply_chain.ubuntu_packages_script COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/ubuntu-packages/test_script.py")
   set_tests_properties(supply_chain.ubuntu_packages_script PROPERTIES
