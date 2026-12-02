@@ -6,7 +6,10 @@ exactly the package files that the lock lists, with scripts/ubuntu-packages.sh. 
 script's lock command writes it; that its snapshot date is not before its base image was created (a -dev package of an older date could
 need an older version of its library than the image has); that every package it unpacks is configured afterwards, at the same version;
 and that every job that installs it runs in that base image, so that the plan apt made for that image is the one that dpkg replays. It
-also checks that no workflow runs apt or names a snapshot date: the lock is the only place where the packages are chosen. It replaces
+also checks that no workflow runs apt or names a snapshot date: the lock is the only place where the packages are chosen. And it checks
+that no job that installs the packages unpacks the cache of package files, and that the jobs that do run without a container, may only
+read and install nothing (FU-31): actions/cache unpacks an entry with tar's absolute-names option, so an entry planted by an earlier run
+could write anywhere in the job that restores it, which therefore hands only the checked files on, as an artifact. It replaces
 tests/workflows/test_ubuntu_packages.py, which kept the snapshot date and package list of two workflows equal (X-002). Each check is
 also tested on a broken example, so that a check that can no longer fail is noticed. It reads the files as text, with the Python
 standard library only. Environment: BAYAN_SOURCE_DIR (the repository; by default the one this file is in).
@@ -143,11 +146,10 @@ def strip_comment(value: str) -> str:
     return re.sub(r"\s+#.*$", "", value).strip().strip("'\"")
 
 
-def installing_jobs(workflow: str) -> dict[str, str | None]:
-    """The jobs of a workflow that run the install command, each with the image of its container (None if it has none).
+def job_bodies(workflow: str) -> dict[str, list[str]]:
+    """The jobs of a workflow, each with the lines of its body; blank lines and comment lines are left out.
 
-    It reads the workflow as text: jobs are the keys one level below the top-level "jobs:", and a job's container image is either
-    "container: <image>" or the "image:" key of its "container:" mapping. Comment lines are ignored."""
+    It reads the workflow as text: jobs are the keys one level below the top-level "jobs:"."""
     jobs: dict[str, list[str]] = {}
     job_indent = None
     current = None
@@ -172,28 +174,56 @@ def installing_jobs(workflow: str) -> dict[str, str | None]:
             continue
         if current:
             jobs[current].append(line)
-    result: dict[str, str | None] = {}
-    for job, body in jobs.items():
-        if not any(INSTALL_COMMAND in line for line in body):
+    return jobs
+
+
+def container_image(body: list[str]) -> str | None:
+    """The image of a job's container, either "container: <image>" or the "image:" key of its "container:" mapping; None without one."""
+    for index, line in enumerate(body):
+        match = re.fullmatch(r"(\s*)container:\s*(.*)", line)
+        if not match:
             continue
-        image = None
-        for index, line in enumerate(body):
-            match = re.fullmatch(r"(\s*)container:\s*(.*)", line)
-            if not match:
-                continue
-            if strip_comment(match.group(2)):
-                image = strip_comment(match.group(2))
+        if strip_comment(match.group(2)):
+            return strip_comment(match.group(2))
+        for inner in body[index + 1 :]:
+            if len(inner) - len(inner.lstrip(" ")) <= len(match.group(1)):
                 break
-            for inner in body[index + 1 :]:
-                if len(inner) - len(inner.lstrip(" ")) <= len(match.group(1)):
-                    break
-                image_match = re.fullmatch(r"\s*image:\s*(.*)", inner)
-                if image_match:
-                    image = strip_comment(image_match.group(1))
-                    break
-            break
-        result[job] = image
-    return result
+            image_match = re.fullmatch(r"\s*image:\s*(.*)", inner)
+            if image_match:
+                return strip_comment(image_match.group(1))
+        return None
+    return None
+
+
+def installing_jobs(workflow: str) -> dict[str, str | None]:
+    """The jobs of a workflow that run the install command, each with the image of its container (None if it has none)."""
+    return {job: container_image(body) for job, body in job_bodies(workflow).items() if any(INSTALL_COMMAND in line for line in body)}
+
+
+# actions/cache, or its restore or save action, in a step's "uses:".
+CACHE_ACTION = re.compile(r"(?:-\s+)?uses:\s*actions/cache(?:/restore|/save)?@")
+
+
+def cache_jobs(workflow: str) -> dict[str, list[str]]:
+    """The jobs of a workflow that restore or save a cache with actions/cache, each with the lines of its body."""
+    return {job: body for job, body in job_bodies(workflow).items() if any(CACHE_ACTION.match(line.strip()) for line in body)}
+
+
+def write_permissions(body: list[str]) -> list[str]:
+    """The lines of a job's permissions that let its token write: a scope set to write, or write-all for every scope."""
+    found = []
+    for index, line in enumerate(body):
+        match = re.fullmatch(r"(\s*)permissions:\s*(.*)", line)
+        if not match:
+            continue
+        if strip_comment(match.group(2)) == "write-all":
+            found.append(line.strip())
+        for inner in body[index + 1 :]:
+            if len(inner) - len(inner.lstrip(" ")) <= len(match.group(1)):
+                break
+            if re.fullmatch(r"\s*[a-z-]+:\s*write", strip_comment(inner)):
+                found.append(inner.strip())
+    return found
 
 
 # apt, its --snapshot option, or a snapshot ID such as 20261111T000000Z (for example a workflow variable that holds one).
@@ -231,6 +261,24 @@ class TheLock(unittest.TestCase):
         for name, text in workflows().items():
             with self.subTest(workflow=name):
                 self.assertEqual(apt_lines(text), [], f"{name} runs apt or names a snapshot date; install from {LOCK.name} instead")
+
+    def test_no_job_that_installs_the_lock_unpacks_a_cache(self) -> None:
+        for name, text in workflows().items():
+            with self.subTest(workflow=name):
+                both = sorted(set(installing_jobs(text)) & set(cache_jobs(text)))
+                self.assertEqual(both, [], f"{name}: these jobs install {LOCK.name} and restore or save a cache; restore it in a job of its own")
+
+    def test_the_jobs_that_unpack_the_cache_run_without_a_container_may_only_read_and_keep_the_artifact_for_a_day(self) -> None:
+        found = set()
+        for name, text in workflows().items():
+            for job, body in cache_jobs(text).items():
+                found.add(f"{name}: {job}")
+                with self.subTest(job=f"{name}: {job}"):
+                    self.assertIsNone(container_image(body), f"{name}: job {job} restores a cache in a container")
+                    self.assertEqual(write_permissions(body), [], f"{name}: job {job} restores a cache and may write")
+                    self.assertEqual([line.strip() for line in body if "retention-days:" in line], ["retention-days: 1"])
+        # The jobs FU-31 added; if the reader stopped finding them, the checks above would pass without checking anything.
+        self.assertLessEqual({"ci.yml: ubuntu-packages", "codeql.yml: ubuntu-packages"}, found)
 
 
 EXAMPLE_LOCK = """\
@@ -274,6 +322,43 @@ jobs:
     steps:
       # sh scripts/ubuntu-packages.sh install is only mentioned here
       - run: echo hello
+"""
+
+EXAMPLE_CACHE_WORKFLOW = """\
+name: Example
+on:
+  pull_request:
+jobs:
+  files:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - run: sh scripts/ubuntu-packages.sh fetch deps/ubuntu-packages.lock "$RUNNER_TEMP/ubuntu-packages"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          retention-days: 1
+  both:
+    runs-on: ubuntu-24.04
+    container: docker.io/library/ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852
+    permissions: write-all
+    steps:
+      - name: Restore
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - run: sh scripts/ubuntu-packages.sh install deps/ubuntu-packages.lock "$RUNNER_TEMP/ubuntu-packages"
+  writer:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write # for example to delete caches
+    steps:
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+  installer:
+    runs-on: ubuntu-24.04
+    steps:
+      # uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 is only mentioned here
+      - run: sh scripts/ubuntu-packages.sh install deps/ubuntu-packages.lock "$RUNNER_TEMP/ubuntu-packages"
 """
 
 
@@ -334,6 +419,16 @@ class TheChecksThemselves(unittest.TestCase):
         )
         image = parse_lock(EXAMPLE_LOCK).image
         self.assertEqual([job for job, job_image in jobs.items() if job_image != image], ["inline", "outside"])
+
+    def test_a_job_that_installs_and_unpacks_a_cache_or_unpacks_it_in_a_container_or_with_write_access_is_found(self) -> None:
+        jobs = cache_jobs(EXAMPLE_CACHE_WORKFLOW)
+        self.assertEqual(sorted(jobs), ["both", "files", "writer"])
+        self.assertEqual(sorted(set(installing_jobs(EXAMPLE_CACHE_WORKFLOW)) & set(jobs)), ["both"])
+        self.assertEqual({job: container_image(body) is not None for job, body in jobs.items()}, {"files": False, "both": True, "writer": False})
+        self.assertEqual(
+            {job: write_permissions(body) for job, body in jobs.items()},
+            {"files": [], "both": ["permissions: write-all"], "writer": ["actions: write # for example to delete caches"]},
+        )
 
     def test_a_workflow_that_runs_apt_is_found(self) -> None:
         self.assertEqual(apt_lines(EXAMPLE_WORKFLOW), [])

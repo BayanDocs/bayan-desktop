@@ -1,6 +1,6 @@
 # Scans this repository with CodeQL, GitHub's static analysis, on every pull request, in the merge queue, on pushes to main and weekly, and uploads the results to GitHub code scanning (work packages X-002 and X-004). Alerts appear under Security → Code scanning, and a pull request shows the ones it would add.
 # Languages: GitHub Actions (the workflows), Python (scripts/, tests/ and the checks in .github/) and C++ (the app and its tests). The QML files are not scanned: CodeQL has no QML support.
-# C++ is analyzed while it is compiled, so the C++ analysis job, which like every analysis job here holds no write permission, builds the app with the same steps as ci.yml's Linux job: in a container from the base image of deps/ubuntu-packages.lock, with the Ubuntu packages that lock lists (scripts/ubuntu-packages.sh fetches each file from the cache or a download, checks it against the lock's size and SHA-256, and installs them with dpkg; only runs on main save the cache, before anything is installed), the Qt release-age check before anything of Qt runs, scripts/dev-setup.sh for the hash-pinned CMake, Ninja and Qt, and the `ci` preset (the build only; the tests run in ci.yml). It uses the container's Python 3, Ubuntu 24.04's (3.11 or newer is enough for scripts/dev-setup.sh), so nothing is downloaded that is not checked against a hash.
+# C++ is analyzed while it is compiled, so the C++ analysis job, which like every analysis job here holds no write permission, builds the app with the same steps as ci.yml's Linux job: in a container from the base image of deps/ubuntu-packages.lock, with the Ubuntu packages that lock lists (as in ci.yml, FU-31: the job "Ubuntu package files (c-cpp)", without the container and with read permissions only, takes each file from the cache or a download with scripts/ubuntu-packages.sh, checks it against the lock's size and SHA-256, saves the cache on main only, and hands the checked files over as an artifact kept for a day; the analysis job checks every file again against the lock of its own checkout and only then installs them with dpkg), the Qt release-age check before anything of Qt runs, scripts/dev-setup.sh for the hash-pinned CMake, Ninja and Qt, and the `ci` preset (the build only; the tests run in ci.yml). It uses the container's Python 3, Ubuntu 24.04's (3.11 or newer is enough for scripts/dev-setup.sh), so nothing is downloaded that is not checked against a hash.
 # Each language has two jobs, so that no job that runs CodeQL, or code of this repository, of its tools or of its dependencies, holds a token that can write (X-004; AGENTS.md, workflow conventions). "CodeQL analysis (<language>)" analyses with read permissions only and keeps its results, one SARIF file, as a workflow artifact for a day. "CodeQL (<language>)", the check that main's ruleset requires, holds security-events: write and, after a first step that fails unless its analysis succeeded, runs only GitHub's own actions: it checks out the repository without credentials, downloads that file and uploads it to code scanning. It runs even when its analysis failed, so that the check fails instead of being skipped, which GitHub would count as passed. The upload jobs keep the ids of the jobs that analysed and uploaded before X-004 (analyze for the matrix), because code scanning tells its configurations apart by the workflow, the job id, the matrix and the category: with new ids, it would see new configurations, and the old ones would stay behind on main with their alerts.
 # CodeQL's engine, the CodeQL bundle, is downloaded by this workflow and checked against the SHA-256 that its release publishes, then handed to the CodeQL action, which would otherwise download it without checking a hash. Keep CODEQL_VERSION equal to the bundle that the pinned github/codeql-action names in its src/defaults.json (version 4.39.3 names 2.27.4), and update both together in the monthly dependency session, in all five BayanDocs repositories.
 # Workflow conventions (AGENTS.md): GitHub's own actions only, pinned to full commit SHAs with the version in a comment; per-job permissions; no credentials kept after checkout; timeouts; the pull_request and merge_group triggers (never pull_request_target).
@@ -137,8 +137,53 @@ jobs:
           sarif_file: ${{ runner.temp }}/codeql-sarif/upload.sarif
           category: /language:${{ matrix.language }}
 
+  # The Ubuntu package files of the C++ analysis job, as in ci.yml's job "Linux · Ubuntu package files" (FU-31), with the same cache key
+  # and folder, so the workflows share the cache: restored, fetched and checked, and on main saved, on the runner itself, not in the
+  # container where the analysis job installs the packages as root, by a job that may only read the repository and installs nothing; it
+  # hands the checked files, and nothing else, to the analysis job as an artifact kept for a day. If it fails, the analysis job is skipped
+  # and "CodeQL (c-cpp)", the required check, fails at its first step.
+  ubuntu-packages:
+    name: Ubuntu package files (c-cpp)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read # check out the repository: the lock and scripts/ubuntu-packages.sh
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore the Ubuntu package files from the cache
+        id: ubuntu-packages-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ubuntu-packages
+          key: ubuntu-packages-v1-${{ hashFiles('deps/ubuntu-packages.lock') }}
+
+      - name: Fetch the Ubuntu package files that deps/ubuntu-packages.lock lists, each checked against its size and SHA-256
+        run: sh scripts/ubuntu-packages.sh fetch deps/ubuntu-packages.lock "$RUNNER_TEMP/ubuntu-packages"
+
+      - name: Save them in the cache (runs on main only)
+        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule') && steps.ubuntu-packages-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ubuntu-packages
+          key: ubuntu-packages-v1-${{ hashFiles('deps/ubuntu-packages.lock') }}
+
+      # The folder holds nothing but the package files that fetch checked; they are compressed already, so they are not compressed again.
+      - name: Hand the checked files to the analysis job, as an artifact kept for a day
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ubuntu-packages
+          path: ${{ runner.temp }}/ubuntu-packages
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
   cpp-analysis:
     name: CodeQL analysis (c-cpp)
+    needs: ubuntu-packages
     runs-on: ubuntu-24.04
     # A container from the base image of deps/ubuntu-packages.lock (tests/ubuntu-packages/test_lock.py keeps them equal), as in ci.yml's Linux jobs.
     container:
@@ -161,26 +206,15 @@ jobs:
       - name: Let git use the checkout, which belongs to the runner's user and not to the container's root
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-      # As in ci.yml: the same lock, cache key and folder, so the jobs share the cache.
-      - name: Restore the Ubuntu package files from the cache
-        id: ubuntu-packages-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # As in ci.yml: download-artifact checks the artifact against the digest recorded when it was uploaded, and writes nothing outside the folder.
+      - name: Download the Ubuntu package files that the job "Ubuntu package files (c-cpp)" fetched and checked
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: ubuntu-packages
           path: ${{ runner.temp }}/ubuntu-packages
-          key: ubuntu-packages-v1-${{ hashFiles('deps/ubuntu-packages.lock') }}
 
-      - name: Fetch the Ubuntu package files that deps/ubuntu-packages.lock lists, each checked against its size and SHA-256
-        run: sh scripts/ubuntu-packages.sh fetch --report "$RUNNER_TEMP/ubuntu-packages.report" deps/ubuntu-packages.lock "$RUNNER_TEMP/ubuntu-packages"
-
-      - name: Save them in the cache (runs on main only), before any package is installed
-        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule') && steps.ubuntu-packages-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/ubuntu-packages
-          key: ubuntu-packages-v1-${{ hashFiles('deps/ubuntu-packages.lock') }}
-
-      - name: Install the Ubuntu packages with dpkg, in apt's recorded order, without apt and without network
-        run: sh scripts/ubuntu-packages.sh install --report "$RUNNER_TEMP/ubuntu-packages.report" deps/ubuntu-packages.lock "$RUNNER_TEMP/ubuntu-packages"
+      - name: Check every file again against this checkout's deps/ubuntu-packages.lock, then install the packages with dpkg, in apt's recorded order, without apt and without network
+        run: sh scripts/ubuntu-packages.sh install deps/ubuntu-packages.lock "$RUNNER_TEMP/ubuntu-packages"
 
       - name: The pinned Qt release is at least 24 hours old (ADR-0017 rule 4), checked before Qt is installed and its tools run in the build
         run: python3 scripts/check-qt-release-age.py
