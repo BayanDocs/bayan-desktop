@@ -1,6 +1,6 @@
 # Scans this repository with CodeQL, GitHub's static analysis, on every pull request, in the merge queue, on pushes to main and weekly, and uploads the results to GitHub code scanning (work packages X-002 and X-004). Alerts appear under Security → Code scanning, and a pull request shows the ones it would add.
 # Languages: GitHub Actions (the workflows), Python (scripts/, tests/ and the checks in .github/) and C++ (the app and its tests). The QML files are not scanned: CodeQL has no QML support.
-# C++ is analyzed while it is compiled, so the C++ analysis job, which like every analysis job here holds no write permission, builds the app with the same steps as ci.yml's Linux job: in a container from the base image of deps/ubuntu-packages.lock, with the Ubuntu packages that lock lists (as in ci.yml, FU-31: the job "Ubuntu package files (c-cpp)", without the container and with read permissions only, takes each file from the cache or a download with scripts/ubuntu-packages.sh, checks it against the lock's size and SHA-256, saves the cache on main only, and hands the checked files over as an artifact kept for a day; the analysis job checks every file again against the lock of its own checkout and only then installs them with dpkg), the Qt release-age check before anything of Qt runs, scripts/dev-setup.sh for the hash-pinned CMake, Ninja and Qt, and the `ci` preset (the build only; the tests run in ci.yml). It uses the container's Python 3, Ubuntu 24.04's (3.11 or newer is enough for scripts/dev-setup.sh), so nothing is downloaded that is not checked against a hash.
+# C++ is analyzed while it is compiled, so the C++ analysis job, which like every analysis job here holds no write permission, builds the app with the same steps as ci.yml's Linux job: in a container from the base image of deps/ubuntu-packages.lock, with the Ubuntu packages that lock lists (as in ci.yml, FU-31: the job "Ubuntu package files (c-cpp)", without the container and with read permissions only, takes each file from the cache or a download with scripts/ubuntu-packages.sh, checks it against the lock's size and SHA-256, saves the cache on main only, and hands the checked files over as an artifact kept for a day; the analysis job checks every file again against the lock of its own checkout and only then installs them with dpkg, and it restores no cache, CodeQL's own included), the Qt release-age check before anything of Qt runs, scripts/dev-setup.sh for the hash-pinned CMake, Ninja and Qt, and the `ci` preset (the build only; the tests run in ci.yml). It uses the container's Python 3, Ubuntu 24.04's (3.11 or newer is enough for scripts/dev-setup.sh), so nothing is downloaded that is not checked against a hash.
 # Each language has two jobs, so that no job that runs CodeQL, or code of this repository, of its tools or of its dependencies, holds a token that can write (X-004; AGENTS.md, workflow conventions). "CodeQL analysis (<language>)" analyses with read permissions only and keeps its results, one SARIF file, as a workflow artifact for a day. "CodeQL (<language>)", the check that main's ruleset requires, holds security-events: write and, after a first step that fails unless its analysis succeeded, runs only GitHub's own actions: it checks out the repository without credentials, downloads that file and uploads it to code scanning. It runs even when its analysis failed, so that the check fails instead of being skipped, which GitHub would count as passed. The upload jobs keep the ids of the jobs that analysed and uploaded before X-004 (analyze for the matrix), because code scanning tells its configurations apart by the workflow, the job id, the matrix and the category: with new ids, it would see new configurations, and the old ones would stay behind on main with their alerts.
 # CodeQL's engine, the CodeQL bundle, is downloaded by this workflow and checked against the SHA-256 that its release publishes, then handed to the CodeQL action, which would otherwise download it without checking a hash. Keep CODEQL_VERSION equal to the bundle that the pinned github/codeql-action names in its src/defaults.json (version 4.39.3 names 2.27.4), and update both together in the monthly dependency session, in all five BayanDocs repositories.
 # Workflow conventions (AGENTS.md): GitHub's own actions only, pinned to full commit SHAs with the version in a comment; per-job permissions; no credentials kept after checkout; timeouts; the pull_request and merge_group triggers (never pull_request_target).
@@ -229,12 +229,23 @@ jobs:
             "https://github.com/github/codeql-action/releases/download/codeql-bundle-v$CODEQL_VERSION/codeql-bundle-linux64.tar.zst"
           echo "$CODEQL_BUNDLE_SHA256  $bundle" | sha256sum --check --strict
 
+      # This job installs the Ubuntu packages as root, so it restores no cache at all (FU-31): actions/cache unpacks an entry with tar's
+      # absolute-names option, here inside the container, and a job of a run on main can save an entry under a key before the job that the
+      # key is meant for. The three settings below turn off every cache that the pinned action could restore. Without them it restores a
+      # TRAP cache on GitHub's runners. The cost: the analysis extracts Qt's headers anew in every run, a few minutes more.
       - name: Initialize CodeQL
         uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        env:
+          # No overlay analysis, and with it no overlay-base database cache, which GitHub's feature flags could otherwise switch on.
+          CODEQL_OVERLAY_DATABASE_MODE: none
         with:
           languages: c-cpp
           build-mode: manual
           tools: ${{ runner.temp }}/codeql-bundle-linux64.tar.zst
+          # No TRAP cache, which the action restores by default on GitHub's runners; an explicit value always wins over its defaults.
+          trap-caching: false
+          # No cache of build dependencies: off by default today, set so that a changed default cannot turn it on.
+          dependency-caching: false
 
       - name: Build (the ci preset, as in ci.yml, without the tests)
         run: |

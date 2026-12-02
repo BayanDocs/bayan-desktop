@@ -9,9 +9,10 @@ and that every job that installs it runs in that base image, so that the plan ap
 also checks that no workflow runs apt or names a snapshot date: the lock is the only place where the packages are chosen. And it checks
 that no job that installs the packages unpacks the cache of package files, and that the jobs that do run without a container, may only
 read and install nothing (FU-31): actions/cache unpacks an entry with tar's absolute-names option, so an entry planted by an earlier run
-could write anywhere in the job that restores it, which therefore hands only the checked files on, as an artifact. Every required check
-that needs such a job runs even when that job failed, and fails at its first step unless that job succeeded, because GitHub skips a job
-whose needs failed and counts a skipped required check as passed. It replaces
+could write anywhere in the job that restores it, which therefore hands only the checked files on, as an artifact. A job that installs the
+packages also runs CodeQL's init action only with every cache of CodeQL turned off, for the same reason. Every required check that needs
+such a job, directly or through other jobs, runs even when the job it needs failed, and fails at its first step unless that job succeeded,
+because GitHub skips a job whose needs failed and counts a skipped required check as passed. It replaces
 tests/workflows/test_ubuntu_packages.py, which kept the snapshot date and package list of two workflows equal (X-002). Each check is
 also tested on a broken example, so that a check that can no longer fail is noticed. It reads the files as text, with the Python
 standard library only. Environment: BAYAN_SOURCE_DIR (the repository; by default the one this file is in).
@@ -279,25 +280,66 @@ def job_needs(body: list[str]) -> list[str]:
     return needs
 
 
-def first_step(body: list[str]) -> list[str]:
-    """The lines of a job's first step: from the first list item below "steps:" to the next item or the end of the steps."""
+def job_steps(body: list[str]) -> list[list[str]]:
+    """The lines of each of a job's steps: each list item below "steps:", up to the next item or the end of the steps."""
     keys = job_keys(body)
     if "steps" not in keys:
         return []
     index = keys["steps"][0]
-    lines: list[str] = []
+    steps: list[list[str]] = []
     item_indent = None
     for inner in body[index + 1 :]:
         if indent_of(inner) <= indent_of(body[index]):
             break
-        if inner.lstrip().startswith("-"):
-            if item_indent is not None and indent_of(inner) == item_indent:
+        if inner.lstrip().startswith("-") and indent_of(inner) == (indent_of(inner) if item_indent is None else item_indent):
+            item_indent = indent_of(inner)
+            steps.append([])
+        if steps:
+            steps[-1].append(inner)
+    return steps
+
+
+def first_step(body: list[str]) -> list[str]:
+    """The lines of a job's first step."""
+    steps = job_steps(body)
+    return steps[0] if steps else []
+
+
+def step_mapping(step: list[str], key: str) -> dict[str, str]:
+    """The entries of a step's mapping `key` (such as with: or env:), each value without comment or quotes."""
+    entries: dict[str, str] = {}
+    for index, line in enumerate(step):
+        match = re.fullmatch(r"(\s*(?:-\s+)?)" + re.escape(key) + r":\s*", line)
+        if not match:
+            continue
+        for inner in step[index + 1 :]:
+            if indent_of(inner) <= len(match.group(1)):
                 break
-            if item_indent is None:
-                item_indent = indent_of(inner)
-        if item_indent is not None:
-            lines.append(inner)
-    return lines
+            entry = re.fullmatch(r"\s*([A-Za-z0-9_-]+):\s*(.*)", inner)
+            if entry:
+                entries[entry.group(1)] = strip_comment(entry.group(2))
+        break
+    return entries
+
+
+# github/codeql-action/init in a step's "uses:".
+CODEQL_INIT = re.compile(r"(?:-\s+)?uses:\s*github/codeql-action/init@")
+# What a job that installs the lock's packages must set on CodeQL's init action, so that the action restores none of its caches, which
+# actions/cache would unpack as root in the job's container: the TRAP cache, which it restores by default on GitHub's runners, the cache of
+# build dependencies, and the overlay-base database cache, which GitHub's feature flags could switch on (FU-31).
+CODEQL_NO_CACHE = {("with", "trap-caching"): "false", ("with", "dependency-caching"): "false", ("env", "CODEQL_OVERLAY_DATABASE_MODE"): "none"}
+
+
+def codeql_cache_problems(body: list[str]) -> list[str]:
+    """The settings that a job's steps with CodeQL's init action lack for it to restore no cache."""
+    problems = []
+    for step in job_steps(body):
+        if not any(CODEQL_INIT.match(line.strip()) for line in step):
+            continue
+        for (mapping, key), value in CODEQL_NO_CACHE.items():
+            if step_mapping(step, mapping).get(key) != value:
+                problems.append(f"its codeql-action/init step does not set {key}: {value} in its {mapping}")
+    return problems
 
 
 def guard_problems(body: list[str], needed: str) -> list[str]:
@@ -315,13 +357,21 @@ def guard_problems(body: list[str], needed: str) -> list[str]:
 
 
 def unguarded_required_jobs(workflow: str, required: set[str]) -> dict[str, list[str]]:
-    """Each job that `required` names and that needs a job that unpacks the cache, with what keeps it from failing when that job failed."""
+    """Each job that `required` names and that needs a job that unpacks the cache, directly or through other jobs, with what keeps it
+    from failing when that job failed. The guard belongs on each job it needs directly on the way: a job's needs context holds only those,
+    and a job skipped on the way is not a success either."""
+    bodies = job_bodies(workflow)
     caching = set(cache_jobs(workflow))
+    needs = {job: job_needs(body) for job, body in bodies.items()}
+
+    def reaches_the_cache(job: str, seen: frozenset[str] = frozenset()) -> bool:
+        return job in caching or any(reaches_the_cache(needed, seen | {job}) for needed in needs.get(job, []) if needed not in seen)
+
     result: dict[str, list[str]] = {}
-    for job, body in job_bodies(workflow).items():
+    for job, body in bodies.items():
         if job_keys(body).get("name", (0, ""))[1] not in required:
             continue
-        for needed in (name for name in job_needs(body) if name in caching):
+        for needed in (name for name in needs[job] if reaches_the_cache(name)):
             result.setdefault(job, []).extend(guard_problems(body, needed))
     return result
 
@@ -363,10 +413,19 @@ class TheLock(unittest.TestCase):
                 self.assertEqual(apt_lines(text), [], f"{name} runs apt or names a snapshot date; install from {LOCK.name} instead")
 
     def test_no_job_that_installs_the_lock_unpacks_a_cache(self) -> None:
+        found = set()
         for name, text in workflows().items():
             with self.subTest(workflow=name):
                 both = sorted(set(installing_jobs(text)) & set(cache_jobs(text)))
                 self.assertEqual(both, [], f"{name}: these jobs install {LOCK.name} and restore or save a cache; restore it in a job of its own")
+            bodies = job_bodies(text)
+            for job in installing_jobs(text):
+                if any(CODEQL_INIT.match(line.strip()) for line in bodies[job]):
+                    found.add(f"{name}: {job}")
+                with self.subTest(job=f"{name}: {job}"):
+                    self.assertEqual(codeql_cache_problems(bodies[job]), [], f"{name}: job {job} installs {LOCK.name} and lets CodeQL restore a cache")
+        # The job that installs the lock and runs CodeQL; if the reader stopped finding it, the check above would pass without checking it.
+        self.assertIn("codeql.yml: cpp-analysis", found)
 
     def test_the_jobs_that_unpack_the_cache_run_without_a_container_may_only_read_and_keep_the_artifact_for_a_day(self) -> None:
         found = set()
@@ -387,9 +446,10 @@ class TheLock(unittest.TestCase):
                 found.add(f"{name}: {job}")
                 with self.subTest(job=f"{name}: {job}"):
                     self.assertEqual(problems, [], f"{name}: job {job} is a required check that a failed job it needs could skip")
-        # The required jobs that need ci.yml's ubuntu-packages job (FU-31); if the reader stopped finding them, or a job lost its name
-        # in REQUIRED_CHECKS, the check above would pass without checking anything.
-        self.assertLessEqual({"ci.yml: linux", "ci.yml: sanitizers"}, found)
+        # The required jobs that need a job that unpacks the cache (FU-31): ci.yml's linux and sanitizers directly, and codeql.yml's cpp
+        # ("CodeQL (c-cpp)") through cpp-analysis. If the reader stopped finding them, or a job lost its name in REQUIRED_CHECKS, the
+        # check above would pass without checking anything.
+        self.assertLessEqual({"ci.yml: linux", "ci.yml: sanitizers", "codeql.yml: cpp"}, found)
 
 
 EXAMPLE_LOCK = """\
@@ -553,6 +613,83 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - run: echo a failed files job skips this job, and no ruleset requires it
+  upload:
+    name: Upload
+    needs: not-required
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          RESULT: ${{ needs.not-required.result }}
+        run: if [ "$RESULT" != success ]; then exit 1; fi
+  upload-skipped:
+    name: Upload skipped
+    needs: not-required
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          RESULT: ${{ needs.not-required.result }}
+        run: if [ "$RESULT" != success ]; then exit 1; fi
+  upload-far-guard:
+    name: Upload far guard
+    needs: not-required
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      # A job's needs context holds only the jobs it needs directly: needs.files is empty here, so this guard checks nothing useful.
+      - env:
+          RESULT: ${{ needs.files.result }}
+        run: if [ "$RESULT" != success ]; then exit 1; fi
+  unrelated:
+    name: Unrelated
+    needs: other
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo needs no job that unpacks the cache
+"""
+
+EXAMPLE_CODEQL_WORKFLOW = """\
+name: Example
+on:
+  pull_request:
+jobs:
+  without:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: sh scripts/ubuntu-packages.sh install deps/ubuntu-packages.lock "$RUNNER_TEMP/ubuntu-packages"
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          languages: c-cpp
+  partly:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: sh scripts/ubuntu-packages.sh install deps/ubuntu-packages.lock "$RUNNER_TEMP/ubuntu-packages"
+      - uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        env:
+          CODEQL_OVERLAY_DATABASE_MODE: overlay
+        with:
+          languages: c-cpp
+          trap-caching: "false" # quoted, which YAML reads as the same string
+          dependency-caching: true
+  with:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: sh scripts/ubuntu-packages.sh install deps/ubuntu-packages.lock "$RUNNER_TEMP/ubuntu-packages"
+      - uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        env:
+          CODEQL_OVERLAY_DATABASE_MODE: none
+        with:
+          languages: c-cpp
+          trap-caching: false
+          dependency-caching: false
+      - uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+  not-installing:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          languages: actions
 """
 
 
@@ -625,15 +762,40 @@ class TheChecksThemselves(unittest.TestCase):
         )
 
     def test_a_required_job_that_a_failed_job_it_needs_could_skip_is_found(self) -> None:
-        required = {"Guarded", "Listed", "Skipped", "Always", "Late", "Wrong job"}
+        required = {"Guarded", "Listed", "Skipped", "Always", "Late", "Wrong job", "Upload", "Upload skipped", "Upload far guard", "Unrelated"}
         problems = unguarded_required_jobs(EXAMPLE_GUARD_WORKFLOW, required)
-        self.assertEqual(set(problems), {"guarded", "listed", "skipped", "always", "late", "wrong-job"})
+        expected = {"guarded", "listed", "skipped", "always", "late", "wrong-job", "upload", "upload-skipped", "upload-far-guard"}
+        self.assertEqual(set(problems), expected)  # "unrelated" needs no job that unpacks the cache, not even through others
+        # Through another job: the guard belongs on the job needed directly on the way.
+        self.assertEqual(problems["upload"], [])
+        self.assertEqual(problems["upload-skipped"], ["it does not run with if: ${{ !cancelled() }}, so GitHub skips it when a job it needs failed"])
+        self.assertEqual(problems["upload-far-guard"], ["its first step does not stop the job unless not-required succeeded"])
         self.assertEqual((problems["guarded"], problems["listed"]), ([], []))
         self.assertEqual(problems["skipped"], ["it does not run with if: ${{ !cancelled() }}, so GitHub skips it when a job it needs failed"])
         self.assertEqual(problems["always"], ["it does not run with if: ${{ !cancelled() }}, so GitHub skips it when a job it needs failed"])
         self.assertEqual(problems["late"], ["its first step does not stop the job unless files succeeded"])
         self.assertEqual(problems["wrong-job"], ["its first step does not stop the job unless files succeeded"])
         self.assertEqual(job_needs(job_bodies(EXAMPLE_GUARD_WORKFLOW)["listed"]), ["other", "files"])
+
+    def test_a_job_that_installs_the_lock_and_lets_codeql_restore_a_cache_is_found(self) -> None:
+        bodies = job_bodies(EXAMPLE_CODEQL_WORKFLOW)
+        self.assertEqual(sorted(installing_jobs(EXAMPLE_CODEQL_WORKFLOW)), ["partly", "with", "without"])
+        self.assertEqual(
+            codeql_cache_problems(bodies["without"]),
+            [
+                "its codeql-action/init step does not set trap-caching: false in its with",
+                "its codeql-action/init step does not set dependency-caching: false in its with",
+                "its codeql-action/init step does not set CODEQL_OVERLAY_DATABASE_MODE: none in its env",
+            ],
+        )
+        self.assertEqual(
+            codeql_cache_problems(bodies["partly"]),
+            [
+                "its codeql-action/init step does not set dependency-caching: false in its with",
+                "its codeql-action/init step does not set CODEQL_OVERLAY_DATABASE_MODE: none in its env",
+            ],
+        )
+        self.assertEqual(codeql_cache_problems(bodies["with"]), [])
 
     def test_a_workflow_that_runs_apt_is_found(self) -> None:
         self.assertEqual(apt_lines(EXAMPLE_WORKFLOW), [])
