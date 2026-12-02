@@ -9,7 +9,9 @@ and that every job that installs it runs in that base image, so that the plan ap
 also checks that no workflow runs apt or names a snapshot date: the lock is the only place where the packages are chosen. And it checks
 that no job that installs the packages unpacks the cache of package files, and that the jobs that do run without a container, may only
 read and install nothing (FU-31): actions/cache unpacks an entry with tar's absolute-names option, so an entry planted by an earlier run
-could write anywhere in the job that restores it, which therefore hands only the checked files on, as an artifact. It replaces
+could write anywhere in the job that restores it, which therefore hands only the checked files on, as an artifact. Every required check
+that needs such a job runs even when that job failed, and fails at its first step unless that job succeeded, because GitHub skips a job
+whose needs failed and counts a skipped required check as passed. It replaces
 tests/workflows/test_ubuntu_packages.py, which kept the snapshot date and package list of two workflows equal (X-002). Each check is
 also tested on a broken example, so that a check that can no longer fail is noticed. It reads the files as text, with the Python
 standard library only. Environment: BAYAN_SOURCE_DIR (the repository; by default the one this file is in).
@@ -226,6 +228,104 @@ def write_permissions(body: list[str]) -> list[str]:
     return found
 
 
+# The checks that main's ruleset requires in bayan-desktop, by the names that GitHub shows for their jobs: REPOSITORIES["bayan-desktop"] and
+# EVERY_REPOSITORY_CHECKS in docs/scripts/github-settings.py, which apply them. A job that one of them names and that needs a job that
+# unpacks the cache must fail, not be skipped, when that job failed (test_the_required_jobs_that_need_a_job_that_unpacks_the_cache_...).
+REQUIRED_CHECKS = {
+    "Linux · verification gate",
+    "Linux · AddressSanitizer and UndefinedBehaviorSanitizer",
+    "macOS (arm64) · build and test",
+    "Windows (MSVC) · build and test",
+    "CodeQL (c-cpp)",
+    "DCO",
+    "REUSE lint",
+    "No update bots",
+    "pip-audit",
+    "Workflow lint",
+    "CodeQL (actions)",
+    "CodeQL (python)",
+}
+
+
+def indent_of(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def job_keys(body: list[str]) -> dict[str, tuple[int, str]]:
+    """The keys of a job's own mapping, each with the index of its line in the body and its value without comment or quotes."""
+    keys: dict[str, tuple[int, str]] = {}
+    for index, line in enumerate(body):
+        match = re.fullmatch(r"\s*([A-Za-z0-9_-]+):(?:\s+(.*))?", line)
+        if match and indent_of(line) == indent_of(body[0]) and match.group(1) not in keys:
+            keys[match.group(1)] = (index, strip_comment(match.group(2) or ""))
+    return keys
+
+
+def job_needs(body: list[str]) -> list[str]:
+    """The jobs that a job needs: "needs: <job>", "needs: [<job>, ...]" or a list below "needs:"."""
+    keys = job_keys(body)
+    if "needs" not in keys:
+        return []
+    index, value = keys["needs"]
+    if value:
+        return [strip_comment(name) for name in value.strip("[]").split(",") if name.strip()]
+    needs = []
+    for inner in body[index + 1 :]:
+        if indent_of(inner) <= indent_of(body[index]):
+            break
+        match = re.fullmatch(r"\s*-\s*(.*)", inner)
+        if match:
+            needs.append(strip_comment(match.group(1)))
+    return needs
+
+
+def first_step(body: list[str]) -> list[str]:
+    """The lines of a job's first step: from the first list item below "steps:" to the next item or the end of the steps."""
+    keys = job_keys(body)
+    if "steps" not in keys:
+        return []
+    index = keys["steps"][0]
+    lines: list[str] = []
+    item_indent = None
+    for inner in body[index + 1 :]:
+        if indent_of(inner) <= indent_of(body[index]):
+            break
+        if inner.lstrip().startswith("-"):
+            if item_indent is not None and indent_of(inner) == item_indent:
+                break
+            if item_indent is None:
+                item_indent = indent_of(inner)
+        if item_indent is not None:
+            lines.append(inner)
+    return lines
+
+
+def guard_problems(body: list[str], needed: str) -> list[str]:
+    """What keeps a job that needs the job `needed` from failing when that job failed: GitHub skips a job whose needs failed, unless the
+    job runs with if: ${{ !cancelled() }}, and the job's first step must then fail unless `needed` succeeded, before anything else runs."""
+    problems = []
+    condition = job_keys(body).get("if", (0, ""))[1]
+    if re.sub(r"\s+", "", condition) not in ("${{!cancelled()}}", "!cancelled()"):
+        problems.append("it does not run with if: ${{ !cancelled() }}, so GitHub skips it when a job it needs failed")
+    step = "\n".join(first_step(body))
+    variables = re.findall(r"^\s*([A-Za-z_][A-Za-z0-9_]*):\s*\$\{\{\s*needs\." + re.escape(needed) + r"\.result\s*\}\}\s*(?:#.*)?$", step, re.M)
+    if not any(f'"${variable}" != success' in step for variable in variables) or "exit 1" not in step:
+        problems.append(f"its first step does not stop the job unless {needed} succeeded")
+    return problems
+
+
+def unguarded_required_jobs(workflow: str, required: set[str]) -> dict[str, list[str]]:
+    """Each job that `required` names and that needs a job that unpacks the cache, with what keeps it from failing when that job failed."""
+    caching = set(cache_jobs(workflow))
+    result: dict[str, list[str]] = {}
+    for job, body in job_bodies(workflow).items():
+        if job_keys(body).get("name", (0, ""))[1] not in required:
+            continue
+        for needed in (name for name in job_needs(body) if name in caching):
+            result.setdefault(job, []).extend(guard_problems(body, needed))
+    return result
+
+
 # apt, its --snapshot option, or a snapshot ID such as 20261111T000000Z (for example a workflow variable that holds one).
 APT_COMMAND = re.compile(
     r"\bapt(?:-get)?\s+(?:-\S+\s+)*(?:install|update|upgrade|dist-upgrade|full-upgrade)\b|--snapshot\b|\bapt-get\b|\b\d{8}T\d{6}Z\b"
@@ -279,6 +379,17 @@ class TheLock(unittest.TestCase):
                     self.assertEqual([line.strip() for line in body if "retention-days:" in line], ["retention-days: 1"])
         # The jobs FU-31 added; if the reader stopped finding them, the checks above would pass without checking anything.
         self.assertLessEqual({"ci.yml: ubuntu-packages", "codeql.yml: ubuntu-packages"}, found)
+
+    def test_the_required_jobs_that_need_a_job_that_unpacks_the_cache_fail_instead_of_being_skipped(self) -> None:
+        found = set()
+        for name, text in workflows().items():
+            for job, problems in unguarded_required_jobs(text, REQUIRED_CHECKS).items():
+                found.add(f"{name}: {job}")
+                with self.subTest(job=f"{name}: {job}"):
+                    self.assertEqual(problems, [], f"{name}: job {job} is a required check that a failed job it needs could skip")
+        # The required jobs that need ci.yml's ubuntu-packages job (FU-31); if the reader stopped finding them, or a job lost its name
+        # in REQUIRED_CHECKS, the check above would pass without checking anything.
+        self.assertLessEqual({"ci.yml: linux", "ci.yml: sanitizers"}, found)
 
 
 EXAMPLE_LOCK = """\
@@ -362,6 +473,89 @@ jobs:
 """
 
 
+EXAMPLE_GUARD_WORKFLOW = """\
+name: Example
+on:
+  pull_request:
+jobs:
+  files:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+  other:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo other
+  guarded:
+    name: Guarded
+    needs: files
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Stop unless the files were fetched
+        env:
+          RESULT: ${{ needs.files.result }}
+        run: |
+          if [ "$RESULT" != success ]; then
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  listed:
+    name: Listed
+    needs:
+      - other
+      - files
+    if: "!cancelled()"
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          FILES: ${{ needs.files.result }} # the job that unpacks the cache
+        run: if [ "$FILES" != success ]; then exit 1; fi
+  skipped:
+    name: Skipped
+    needs: [other, files]
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          RESULT: ${{ needs.files.result }}
+        run: if [ "$RESULT" != success ]; then exit 1; fi
+  always:
+    name: Always
+    needs: files
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          RESULT: ${{ needs.files.result }}
+        run: if [ "$RESULT" != success ]; then exit 1; fi
+  late:
+    name: Late
+    needs: files
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - env:
+          RESULT: ${{ needs.files.result }}
+        run: if [ "$RESULT" != success ]; then exit 1; fi
+  wrong-job:
+    name: Wrong job
+    needs: [other, files]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          RESULT: ${{ needs.other.result }}
+        run: if [ "$RESULT" != success ]; then exit 1; fi
+  not-required:
+    name: Not required
+    needs: files
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo a failed files job skips this job, and no ruleset requires it
+"""
+
+
 class TheChecksThemselves(unittest.TestCase):
     """Each check on a broken example, so that a check that can no longer fail is noticed (AC-4 of X-005)."""
 
@@ -429,6 +623,17 @@ class TheChecksThemselves(unittest.TestCase):
             {job: write_permissions(body) for job, body in jobs.items()},
             {"files": [], "both": ["permissions: write-all"], "writer": ["actions: write # for example to delete caches"]},
         )
+
+    def test_a_required_job_that_a_failed_job_it_needs_could_skip_is_found(self) -> None:
+        required = {"Guarded", "Listed", "Skipped", "Always", "Late", "Wrong job"}
+        problems = unguarded_required_jobs(EXAMPLE_GUARD_WORKFLOW, required)
+        self.assertEqual(set(problems), {"guarded", "listed", "skipped", "always", "late", "wrong-job"})
+        self.assertEqual((problems["guarded"], problems["listed"]), ([], []))
+        self.assertEqual(problems["skipped"], ["it does not run with if: ${{ !cancelled() }}, so GitHub skips it when a job it needs failed"])
+        self.assertEqual(problems["always"], ["it does not run with if: ${{ !cancelled() }}, so GitHub skips it when a job it needs failed"])
+        self.assertEqual(problems["late"], ["its first step does not stop the job unless files succeeded"])
+        self.assertEqual(problems["wrong-job"], ["its first step does not stop the job unless files succeeded"])
+        self.assertEqual(job_needs(job_bodies(EXAMPLE_GUARD_WORKFLOW)["listed"]), ["other", "files"])
 
     def test_a_workflow_that_runs_apt_is_found(self) -> None:
         self.assertEqual(apt_lines(EXAMPLE_WORKFLOW), [])
