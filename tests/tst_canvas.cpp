@@ -1024,7 +1024,8 @@ void TestCanvas::replacementsStayInTheEditableText() {
   // A range that reaches beyond both ends of the text replaces all of it.
   typeText(fixture->window.get(), u"abcd"_s);
   QTest::keyClick(fixture->window.get(), Qt::Key_Left);
-  QTRY_COMPARE(caretOffset(*fixture->session), 3);
+  // The whole line, not only the caret, which is at 3 after "abc" too, before "d" and the arrow have reached the engine.
+  QTRY_COMPARE(lineState(*fixture->session), (LineState{.text = u"abcd"_s, .anchor = 3, .focus = 3}));
   sendIme(&canvas, QString(), {}, u"X"_s, -1'000'000, 2'000'000);
   QTRY_COMPARE(editableText(*fixture->session), u"X"_s);
   QTRY_COMPARE(caretOffset(*fixture->session), 1);
