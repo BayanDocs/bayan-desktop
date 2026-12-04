@@ -5,6 +5,7 @@
 #include "documentsession.h"
 
 #include <QtCore/QCoreApplication>
+#include <QtCore/QLocale>
 #include <QtGui/QWindow>
 #include <QtQuick/QQuickWindow>
 
@@ -102,8 +103,8 @@ QString CanvasAccessible::text(QAccessible::Text type) const {
 }
 
 void CanvasAccessible::setText(QAccessible::Text /*type*/, const QString & /*text*/) {
-  // Replacing the whole document's text is not something a screen reader should do, and the engine at the pinned core has no message for it
-  // (engine protocol §14.4 adds replacement ranges: CORE-014, DESK-005).
+  // Replacing the whole document's text at once is not something a screen reader should do: edits go through the editable-text interface,
+  // as ranges of an editable node (engine protocol §14.4).
 }
 
 QRect CanvasAccessible::rect() const {
@@ -128,8 +129,8 @@ QAccessible::State CanvasAccessible::state() const {
   state.focused = canvas->hasActiveFocus();
   state.editable = true;
   state.multiLine = true;
-  // Not selectableText: the engine at the pinned core offers no selection yet (the DESK-002 report, section 6); engine protocol §14.4 and
-  // §14.7 item 2 add it (CORE-014, DESK-005).
+  // The engine reports its selection in the tree and takes input.select (engine protocol §14.4, §14.7 item 2).
+  state.selectableText = true;
   state.invisible = !canvas->isVisible() || canvas->window() == nullptr || !canvas->window()->isVisible();
   return state;
 }
@@ -142,9 +143,23 @@ void *CanvasAccessible::interface_cast(QAccessible::InterfaceType type) {
     return static_cast<QAccessibleEditableTextInterface *>(&editableText_);
   case QAccessible::ActionInterface:
     return static_cast<QAccessibleActionInterface *>(&action_);
+  case QAccessible::AttributesInterface:
+    return static_cast<QAccessibleAttributesInterface *>(&attributes_);
   default:
     return nullptr;
   }
+}
+
+QString CanvasAccessible::attributeText(const QString &lang, std::optional<protocol::TextDirection> dir) {
+  // The language is a BCP 47 tag, checked when the tree arrived (protocol::isLanguageTag), so that it can hold neither ":" nor ";".
+  QString result;
+  if (!lang.isEmpty()) {
+    result += u"language:"_s + lang + u';';
+  }
+  if (dir) {
+    result += *dir == protocol::TextDirection::Rtl ? u"writing-mode:rl;"_s : u"writing-mode:lr;"_s;
+  }
+  return result;
 }
 
 int CanvasAccessible::cursorPosition() const {
@@ -152,36 +167,107 @@ int CanvasAccessible::cursorPosition() const {
   return canvas == nullptr ? 0 : canvas->accessibleCursorPosition();
 }
 
-bool CanvasAccessible::deletableAtCaret(int startOffset, int endOffset) const {
+void CanvasAccessible::select(int anchor, int focus) const {
+  // The engine decides where a caret or a selection may be: in v1 only in its editable line, and CORE-125 decides selections in text that
+  // is not editable. The interface reports the engine's selection once it answers (§14.4).
   const DocumentCanvas *canvas = this->canvas();
-  if (canvas == nullptr || startOffset >= endOffset) {
-    return false;
+  const auto from = canvas != nullptr ? canvas->accessibleText().positionAt(anchor) : std::nullopt;
+  const auto to = canvas != nullptr ? canvas->accessibleText().positionAt(focus) : std::nullopt;
+  if (from && to && canvas->session() != nullptr) {
+    canvas->session()->sendSelection(*from, *to);
   }
-  const int caret = cursorPosition();
-  const AccessibleText::Segment *segment = canvas->accessibleText().segmentAt(caret);
-  return segment != nullptr && segment->editable && startOffset >= segment->start && endOffset <= segment->end() &&
-         (startOffset == caret || endOffset == caret);
 }
 
-void CanvasAccessible::Text::selection(int /*selectionIndex*/, int *startOffset, int *endOffset) const {
-  // No selections in the pinned engine's accessibility tree yet (engine protocol §14.7 item 2 adds them: CORE-014, DESK-005).
-  *startOffset = 0;
-  *endOffset = 0;
+void CanvasAccessible::replace(int start, int end, const QString &text) const {
+  // One input.text with the range it replaces, in the node's own offsets: an insertion is a range whose ends are equal, a deletion empty
+  // text (§14.4). Only an editable node's text can be edited, and an edit that changes nothing is not sent.
+  const DocumentCanvas *canvas = this->canvas();
+  const auto range = canvas != nullptr ? canvas->accessibleText().editableRange(start, end) : std::nullopt;
+  if (range && (range->start != range->end || !text.isEmpty()) && canvas->session() != nullptr) {
+    canvas->session()->sendText(text, range);
+  }
 }
 
-int CanvasAccessible::Text::selectionCount() const { return 0; }
+QString CanvasAccessible::lineText(const std::optional<AccessibleText::Range> &line, int *startOffset, int *endOffset) const {
+  const DocumentCanvas *canvas = this->canvas();
+  if (canvas == nullptr || !line) {
+    *startOffset = -1;
+    *endOffset = -1;
+    return {};
+  }
+  *startOffset = line->start;
+  *endOffset = line->end;
+  return canvas->accessibleText().text().mid(line->start, line->end - line->start);
+}
 
-void CanvasAccessible::Text::addSelection(int /*startOffset*/, int /*endOffset*/) {}
+void CanvasAccessible::Text::selection(int selectionIndex, int *startOffset, int *endOffset) const {
+  const DocumentCanvas *canvas = owner_.canvas();
+  if (canvas == nullptr || selectionIndex < 0 || std::cmp_greater_equal(selectionIndex, canvas->accessibleSelections().size())) {
+    *startOffset = 0;
+    *endOffset = 0;
+    return;
+  }
+  // Qt's interface has no direction for a selection: it gets the range from its smaller end to its larger one.
+  const auto [start, end] = canvas->accessibleSelections().at(static_cast<std::size_t>(selectionIndex)).ordered();
+  *startOffset = start;
+  *endOffset = end;
+}
 
-void CanvasAccessible::Text::removeSelection(int /*selectionIndex*/) {}
+int CanvasAccessible::Text::selectionCount() const {
+  const DocumentCanvas *canvas = owner_.canvas();
+  return canvas == nullptr ? 0 : static_cast<int>(canvas->accessibleSelections().size());
+}
 
-void CanvasAccessible::Text::setSelection(int /*selectionIndex*/, int /*startOffset*/, int /*endOffset*/) {}
+void CanvasAccessible::Text::addSelection(int startOffset, int endOffset) {
+  // The engine holds one selection in v1: a new one replaces it.
+  owner_.select(startOffset, endOffset);
+}
+
+void CanvasAccessible::Text::removeSelection(int selectionIndex) {
+  // What is left is a caret at the selection's focus.
+  const DocumentCanvas *canvas = owner_.canvas();
+  if (canvas != nullptr && selectionIndex >= 0 && std::cmp_less(selectionIndex, canvas->accessibleSelections().size())) {
+    const int focus = canvas->accessibleSelections().at(static_cast<std::size_t>(selectionIndex)).focus;
+    owner_.select(focus, focus);
+  }
+}
+
+void CanvasAccessible::Text::setSelection(int /*selectionIndex*/, int startOffset, int endOffset) {
+  // Qt gives no direction: the start is the anchor and the end the focus.
+  owner_.select(startOffset, endOffset);
+}
 
 int CanvasAccessible::Text::cursorPosition() const { return owner_.cursorPosition(); }
 
-void CanvasAccessible::Text::setCursorPosition(int /*position*/) {
-  // The engine at the pinned core cannot move the caret to an offset yet; input.select (engine protocol §14.4) adds it (CORE-014,
-  // DESK-005).
+void CanvasAccessible::Text::setCursorPosition(int position) { owner_.select(position, position); }
+
+QString CanvasAccessible::Text::textBeforeOffset(int offset, QAccessible::TextBoundaryType boundaryType, int *startOffset,
+                                                 int *endOffset) const {
+  const DocumentCanvas *canvas = owner_.canvas();
+  if (boundaryType != QAccessible::LineBoundary || canvas == nullptr) {
+    return QAccessibleTextInterface::textBeforeOffset(offset, boundaryType, startOffset, endOffset);
+  }
+  return owner_.lineText(canvas->accessibleText().lineBefore(offset), startOffset, endOffset);
+}
+
+QString CanvasAccessible::Text::textAfterOffset(int offset, QAccessible::TextBoundaryType boundaryType, int *startOffset,
+                                                int *endOffset) const {
+  const DocumentCanvas *canvas = owner_.canvas();
+  if (boundaryType != QAccessible::LineBoundary || canvas == nullptr) {
+    return QAccessibleTextInterface::textAfterOffset(offset, boundaryType, startOffset, endOffset);
+  }
+  return owner_.lineText(canvas->accessibleText().lineAfter(offset), startOffset, endOffset);
+}
+
+QString CanvasAccessible::Text::textAtOffset(int offset, QAccessible::TextBoundaryType boundaryType, int *startOffset,
+                                             int *endOffset) const {
+  // Lines are the engine's, as laid out (engine protocol §14.7 item 2); characters, words, sentences and paragraphs (one per node) are
+  // found in the text by Qt.
+  const DocumentCanvas *canvas = owner_.canvas();
+  if (boundaryType != QAccessible::LineBoundary || canvas == nullptr) {
+    return QAccessibleTextInterface::textAtOffset(offset, boundaryType, startOffset, endOffset);
+  }
+  return owner_.lineText(canvas->accessibleText().lineAt(offset), startOffset, endOffset);
 }
 
 QString CanvasAccessible::Text::text(int startOffset, int endOffset) const {
@@ -210,10 +296,14 @@ QRect CanvasAccessible::Text::characterRect(int offset) const {
   return itemRect ? screenRect(*canvas, *itemRect) : QRect();
 }
 
-int CanvasAccessible::Text::offsetAtPoint(const QPoint & /*point*/) const {
-  // Which character is under a point is hit-testing, which belongs to the engine (engine protocol §7); the engine at the pinned core has no
-  // query for it yet (query.hit, engine protocol §14.4: CORE-014, DESK-005).
-  return -1;
+int CanvasAccessible::Text::offsetAtPoint(const QPoint &point) const {
+  // Hit-testing belongs to the engine (engine protocol §7), but this answer cannot wait for query.hit: it comes from the engine's character
+  // boxes, which the engine sends for that purpose (§14.4).
+  const DocumentCanvas *canvas = owner_.canvas();
+  if (canvas == nullptr || canvas->window() == nullptr) {
+    return -1;
+  }
+  return canvas->characterAt(canvas->mapFromGlobal(QPointF(point)));
 }
 
 void CanvasAccessible::Text::scrollToSubstring(int startIndex, int /*endIndex*/) {
@@ -228,51 +318,26 @@ void CanvasAccessible::Text::scrollToSubstring(int startIndex, int /*endIndex*/)
 }
 
 QString CanvasAccessible::Text::attributes(int offset, int *startOffset, int *endOffset) const {
-  // The pinned engine's tree has no text attributes yet (fonts, styles, languages; engine protocol §14.7 item 2 adds language and
-  // direction: CORE-014, DESK-005); report one run per line.
+  // The language and the direction of the stretch around the offset: a node's own, inherited from the nodes above it, or a run's (engine
+  // protocol §14.7 item 2), in IAccessible2's form.
   const DocumentCanvas *canvas = owner_.canvas();
-  const AccessibleText::Segment *segment = canvas == nullptr ? nullptr : canvas->accessibleText().segmentAt(offset);
-  *startOffset = segment == nullptr ? offset : segment->start;
-  *endOffset = segment == nullptr ? offset : segment->end();
-  return {};
+  if (canvas == nullptr) {
+    *startOffset = offset;
+    *endOffset = offset;
+    return {};
+  }
+  const AccessibleText::Attributes attributes = canvas->accessibleText().attributesAt(offset);
+  *startOffset = attributes.start;
+  *endOffset = attributes.end;
+  return attributeText(attributes.lang, attributes.dir);
 }
 
-void CanvasAccessible::EditableText::deleteText(int startOffset, int endOffset) {
-  // The engine at the pinned core edits only at the caret, with keys; text elsewhere cannot be deleted from here until input.text takes a
-  // range (engine protocol §14.4: CORE-014, DESK-005).
-  DocumentCanvas *canvas = owner_.canvas();
-  if (canvas == nullptr || !owner_.deletableAtCaret(startOffset, endOffset)) {
-    return;
-  }
-  const int caret = owner_.cursorPosition();
-  canvas->deleteAroundCaret(caret - startOffset, endOffset - caret);
-}
+void CanvasAccessible::EditableText::deleteText(int startOffset, int endOffset) { owner_.replace(startOffset, endOffset, QString()); }
 
-void CanvasAccessible::EditableText::insertText(int offset, const QString &text) {
-  const DocumentCanvas *canvas = owner_.canvas();
-  if (canvas == nullptr || offset != owner_.cursorPosition() || text.isEmpty()) {
-    return;
-  }
-  const AccessibleText::Segment *segment = canvas->accessibleText().segmentAt(offset);
-  if (segment != nullptr && segment->editable && canvas->session() != nullptr) {
-    canvas->session()->sendText(text);
-  }
-}
+void CanvasAccessible::EditableText::insertText(int offset, const QString &text) { owner_.replace(offset, offset, text); }
 
 void CanvasAccessible::EditableText::replaceText(int startOffset, int endOffset, const QString &text) {
-  // Replacing an empty range inserts.
-  if (startOffset == endOffset) {
-    insertText(startOffset, text);
-    return;
-  }
-  if (!owner_.deletableAtCaret(startOffset, endOffset)) {
-    return;
-  }
-  deleteText(startOffset, endOffset);
-  // The engine handles messages in order, so the text lands where the deleted text was.
-  if (const DocumentCanvas *canvas = owner_.canvas(); canvas != nullptr && canvas->session() != nullptr && !text.isEmpty()) {
-    canvas->session()->sendText(text);
-  }
+  owner_.replace(startOffset, endOffset, text);
 }
 
 QStringList CanvasAccessible::Action::actionNames() const { return {setFocusAction()}; }
@@ -284,5 +349,23 @@ void CanvasAccessible::Action::doAction(const QString &actionName) {
 }
 
 QStringList CanvasAccessible::Action::keyBindingsForAction(const QString & /*actionName*/) const { return {}; }
+
+QList<QAccessible::Attribute> CanvasAccessible::Attributes::attributeKeys() const {
+  const DocumentCanvas *canvas = owner_.canvas();
+  if (canvas == nullptr || canvas->accessibleText().language().isEmpty()) {
+    return {};
+  }
+  return {QAccessible::Attribute::Locale};
+}
+
+QVariant CanvasAccessible::Attributes::attributeValue(QAccessible::Attribute key) const {
+  // The document's language, the document node's (engine protocol §14.7 item 2): screen readers on Windows and macOS read the object's
+  // language from it.
+  const DocumentCanvas *canvas = owner_.canvas();
+  if (key != QAccessible::Attribute::Locale || canvas == nullptr || canvas->accessibleText().language().isEmpty()) {
+    return {};
+  }
+  return QLocale(canvas->accessibleText().language());
+}
 
 } // namespace bayan

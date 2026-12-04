@@ -85,6 +85,11 @@ qt_add_resources(tst_conformance conformance_vectors
   PREFIX "/bayan/test/conformance"
   BASE "${PROJECT_SOURCE_DIR}/src/engine/stub/schema/conformance"
   FILES ${conformance_vectors})
+# app.canvas runs the shell cases of text-input.json through Qt's interfaces against the engine, and needs them too.
+qt_add_resources(tst_canvas canvas_conformance_vectors
+  PREFIX "/bayan/test/conformance"
+  BASE "${PROJECT_SOURCE_DIR}/src/engine/stub/schema/conformance"
+  FILES ${conformance_vectors})
 
 # Unit tests of the tests' checker of the engine protocol's JSON Schema (support/protocolschema.h), which needs no engine.
 qt_add_executable(tst_protocolschema tst_protocolschema.cpp)

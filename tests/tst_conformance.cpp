@@ -8,11 +8,17 @@
 // - tile-grid.json: the page sizes and tile rectangles of TileGrid (§14.6 item 3);
 // - a11y-limits.json: which accessibility trees the shell accepts, and which parts of a node's children it asks for (§14.7 item 1);
 // - keys.json: which presses KeyBindings sends to the engine, with the key data that the engine resolves for each platform and runtime,
-//   which the file's engine cases hold (§14.3); and the shell must be able to read the key data of every platform and runtime.
+//   which the file's engine cases hold (§14.3); and the shell must be able to read the key data of every platform and runtime;
+// - text-input.json: the message that the shell sends for a platform's edit of the text it mirrors (§14.4), built by the shell's own code:
+//   AccessibleText for the text and editable-text interfaces, ImeTranslator for an input method's range relative to the caret. The text
+//   and the selection that the engine shows afterwards need an engine: app.canvas runs the same cases through Qt's interfaces against the
+//   real engine and checks them.
 // A case of these files that the test does not recognize, by its for, its fields or its inputs, fails it, so that a new case cannot pass
 // unnoticed (§15); cases for the engine, the bindings and the web shell are recognized and left to them.
 
+#include "accessibletext.h"
 #include "engine.h"
+#include "imetranslator.h"
 #include "keybindings.h"
 #include "protocol.h"
 #include "sessiontracker.h"
@@ -24,6 +30,7 @@
 #include <QtCore/QJsonObject>
 #include <QtCore/QRegularExpression>
 #include <QtCore/QSet>
+#include <QtGui/QInputMethodEvent>
 #include <QtTest/QTest>
 
 #include <optional>
@@ -273,6 +280,7 @@ private slots:
   void tileGridCases();
   void accessibilityLimitCases();
   void keyCases();
+  void textInputCases();
   void unknownCasesAreNotRecognized();
   void unknownExpectationsAreNotRecognized();
 };
@@ -477,6 +485,98 @@ void TestConformance::keyCases() {
     ++run;
   }
   QVERIFY(run >= 30);
+}
+
+void TestConformance::textInputCases() {
+  const auto cases = recognizedCases(
+      u"text-input"_s,
+      {
+          {
+              .fields = {u"id"_s, u"description"_s, u"for"_s, u"before"_s, u"platform"_s, u"send"_s, u"expect"_s},
+              .forValues = {u"shell"_s, u"engine"_s},
+          },
+          {.fields = {u"id"_s, u"description"_s, u"for"_s, u"before"_s, u"steps"_s, u"expect"_s}, .forValues = {u"engine"_s}},
+      });
+  if (!cases) {
+    QFAIL("the vectors could not be read");
+  }
+  int run = 0;
+  for (const auto &value : *cases) {
+    const QJsonObject testCase = value.toObject();
+    if (!isOurs(testCase)) {
+      continue;
+    }
+    const QString id = testCase.value(u"id"_s).toString();
+    // The text the shell mirrors: a document whose one paragraph is the case's editable node, as the engine shows it. A composition, or
+    // any other input this runner does not know, fails the case (§15).
+    const QJsonObject before = testCase.value(u"before"_s).toObject();
+    QVERIFY2((keysOf(before) - QSet<QString>{u"node"_s, u"text"_s, u"anchor"_s, u"focus"_s}).isEmpty(),
+             qPrintable(id + u": an unknown input"_s));
+    const qint64 node = before.value(u"node"_s).toInteger();
+    const QString text = before.value(u"text"_s).toString();
+    const int focus = before.value(u"focus"_s).toInt(static_cast<int>(text.size()));
+    const QJsonObject paragraph{{u"id"_s, node}, {u"role"_s, u"paragraph"_s}, {u"text"_s, text}, {u"editable"_s, true}};
+    const auto tree = protocol::parseAccessibleTree(
+        QJsonObject{
+            {u"id"_s, node == 1 ? 2 : 1},
+            {u"role"_s, u"document"_s},
+            {u"children"_s, QJsonArray{paragraph}},
+        },
+        1);
+    if (!tree) {
+      QFAIL(qPrintable(id + u": the mirror's tree was refused"_s));
+    }
+    const AccessibleText mirror(*tree);
+    const int start = mirror.segmentOf(static_cast<quint64>(node))->start;
+    // The platform's edit, through the shell's code for it.
+    const QJsonObject platform = testCase.value(u"platform"_s).toObject();
+    const QString newText = platform.value(u"text"_s).toString();
+    const auto edit = [&mirror, &newText](int from, int to) {
+      const auto range = mirror.editableRange(from, to);
+      return range ? QJsonObject{{u"type"_s, u"input.text"_s}, {u"payload"_s, protocol::textPayload(newText, range)}} : QJsonObject();
+    };
+    const auto select = [&mirror](int anchor, int to) {
+      const auto from = mirror.positionAt(anchor);
+      const auto end = mirror.positionAt(to);
+      return from && end ? QJsonObject{{u"type"_s, u"input.select"_s}, {u"payload"_s, protocol::selectPayload(*from, *end)}}
+                         : QJsonObject();
+    };
+    const QStringList kinds = (keysOf(platform) - QSet<QString>{u"text"_s}).values();
+    QVERIFY2(kinds.size() == 1, qPrintable(id + u": an unknown platform edit"_s));
+    const QString &kind = kinds.first();
+    const QJsonValue parameters = platform.value(kind);
+    const auto parameter = [&parameters](const QString &name) { return parameters.toObject().value(name).toInt(); };
+    QJsonObject message;
+    if (kind == u"replace"_s || kind == u"delete"_s) {
+      message = edit(start + parameter(u"start"_s), start + parameter(u"end"_s));
+    } else if (kind == u"replace_from_caret"_s) {
+      // Qt's input-method event, as ImeTranslator and the canvas turn it into a range of the node.
+      QInputMethodEvent event;
+      event.setCommitString(newText, parameter(u"from"_s), parameter(u"length"_s));
+      ImeTranslator ime;
+      const std::vector<ImeAction> actions = ime.translate(event);
+      QVERIFY2(actions.size() == 1 && actions.front().kind == ImeAction::Kind::Replace, qPrintable(id));
+      const auto fromCaret = ImeTranslator::rangeFromCaret(text, focus, actions.front().replaceFrom, actions.front().length);
+      QVERIFY2(fromCaret.has_value(), qPrintable(id + u": the range lies outside the text"_s));
+      const auto [from, to] = fromCaret.value_or(std::pair(0, 0));
+      const protocol::TextReplace range{.node = static_cast<quint64>(node), .start = from, .end = to};
+      message = QJsonObject{{u"type"_s, u"input.text"_s}, {u"payload"_s, protocol::textPayload(actions.front().text, range)}};
+    } else if (kind == u"insert"_s) {
+      message = edit(start + parameters.toInt(), start + parameters.toInt());
+    } else if (kind == u"select"_s) {
+      message = select(start + parameter(u"anchor"_s), start + parameter(u"focus"_s));
+    } else if (kind == u"caret"_s) {
+      message = select(start + parameters.toInt(), start + parameters.toInt());
+    } else {
+      QFAIL(qPrintable(id + u": an unknown platform edit "_s + kind));
+    }
+    QVERIFY2(message == testCase.value(u"send"_s).toObject(), qPrintable(id + u": "_s + compact(message)));
+    // What the engine shows afterwards: app.canvas checks it against the real engine.
+    const QJsonObject expected = testCase.value(u"expect"_s).toObject();
+    QVERIFY2(keysOf(expected) == (QSet<QString>{u"text"_s, u"anchor"_s, u"focus"_s}), qPrintable(id + u": an unknown expectation"_s));
+    ++run;
+  }
+  QVERIFY(run >= 7);
 }
 
 void TestConformance::unknownCasesAreNotRecognized() {

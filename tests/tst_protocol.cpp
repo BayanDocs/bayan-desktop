@@ -86,6 +86,8 @@ private slots:
   void readsAnAccessibilityTree();
   void refusesMalformedAccessibilityTrees();
   void caretIsAPositionOrNull();
+  void nodesCarryLanguagesDirectionsRunsAndLines();
+  void selectionsHitsAndClipboardItemsAreChecked();
   void replacingANodeKeepsTheTreeValid();
   void inputPayloadsHaveTheProtocolsShape();
 };
@@ -231,6 +233,19 @@ void TestProtocol::welcomesAreReadFieldByField() {
   for (const QString &field : {u"protocol_version"_s, u"engine_version"_s, u"layout_epoch"_s, u"features"_s}) {
     QVERIFY2(!with(field, QJsonValue(QJsonValue::Undefined)), qPrintable(field));
   }
+  // The clipboard formats (§14.5): none from an engine of v1 before CORE-014, which leaves the field out, and none for null; otherwise
+  // strings.
+  QVERIFY(parsed->clipboardFormats.isEmpty());
+  QJsonObject formats = welcome;
+  formats.insert(u"clipboard_formats"_s, QJsonArray{u"text/plain"_s, u"text/html"_s});
+  QVERIFY(matches(formats, u"Welcome"_s));
+  QCOMPARE(parseWelcome(formats).value_or(Welcome{}).clipboardFormats, (QStringList{u"text/plain"_s, u"text/html"_s}));
+  formats.insert(u"clipboard_formats"_s, QJsonValue::Null);
+  QVERIFY(matches(formats, u"Welcome"_s));
+  const auto nulled = parseWelcome(formats);
+  QVERIFY(nulled && nulled->clipboardFormats.isEmpty());
+  QVERIFY(!with(u"clipboard_formats"_s, QJsonArray{1}));
+  QVERIFY(!with(u"clipboard_formats"_s, u"text/plain"_s));
 }
 
 void TestProtocol::manifestKeysAreReadAsTheEngineGivesThem() {
@@ -501,6 +516,160 @@ void TestProtocol::caretIsAPositionOrNull() {
   QVERIFY(!parseAccessibleCaret(QJsonValue(QJsonValue::Undefined))); // missing is not null
 }
 
+void TestProtocol::nodesCarryLanguagesDirectionsRunsAndLines() {
+  // §14.7 item 2: a node's language (a BCP 47 tag) and direction, the runs of its text in another language or direction, and its line
+  // starts. "a😀b c": the emoji is the code units 1 and 2.
+  QJsonObject node = textNode(2, u"paragraph"_s, u"a😀b c"_s);
+  node.insert(u"lang"_s, u"ar-EG"_s);
+  node.insert(u"dir"_s, u"rtl"_s);
+  node.insert(u"runs"_s, QJsonArray{
+                             QJsonObject{{u"start"_s, 1}, {u"end"_s, 3}, {u"lang"_s, u"en"_s}},
+                             QJsonObject{{u"start"_s, 4}, {u"end"_s, 6}, {u"dir"_s, u"ltr"_s}},
+                         });
+  node.insert(u"line_starts"_s, QJsonArray{0, 4});
+  const QJsonObject root{
+      {u"id"_s, 1}, {u"role"_s, u"document"_s}, {u"lang"_s, u"en"_s}, {u"dir"_s, u"ltr"_s}, {u"children"_s, QJsonArray{node}},
+  };
+  QVERIFY(matches(root, u"A11yNode"_s));
+  const auto tree = parseAccessibleTree(root, 1);
+  if (!tree) {
+    QFAIL("the sample was refused");
+  }
+  QCOMPARE(tree->root().lang, u"en"_s);
+  QVERIFY(tree->root().dir == TextDirection::Ltr);
+  const AccessibleNode *parsed = tree->find(2);
+  QCOMPARE(parsed->lang, u"ar-EG"_s);
+  QVERIFY(parsed->dir == TextDirection::Rtl);
+  QCOMPARE(parsed->runs, (std::vector<TextRun>{{.start = 1, .end = 3, .lang = u"en"_s, .dir = std::nullopt},
+                                               {.start = 4, .end = 6, .lang = {}, .dir = TextDirection::Ltr}}));
+  QCOMPARE(parsed->lineStarts, (std::vector<int>{0, 4}));
+  // Null counts as absent, as from an engine before CORE-014, whose nodes have none of these.
+  QJsonObject nulls = textNode(2, u"paragraph"_s, u"x"_s);
+  for (const QString &field : {u"lang"_s, u"dir"_s, u"runs"_s, u"line_starts"_s}) {
+    nulls.insert(field, QJsonValue::Null);
+  }
+  const auto plain = parseAccessibleTree(nulls, 1);
+  QVERIFY(plain && plain->root().lang.isEmpty() && !plain->root().dir && plain->root().runs.empty() && plain->root().lineStarts.empty());
+  // Each of these breaks the protocol.
+  const auto refused = [&node](const QString &field, const QJsonValue &value) {
+    QJsonObject changed = node;
+    changed.insert(field, value);
+    return !parseAccessibleTree(changed, 1).has_value();
+  };
+  const auto run = [](int start, int end, const QJsonValue &lang, const QJsonValue &dir) {
+    QJsonObject object{{u"start"_s, start}, {u"end"_s, end}};
+    if (!lang.isUndefined()) {
+      object.insert(u"lang"_s, lang);
+    }
+    if (!dir.isUndefined()) {
+      object.insert(u"dir"_s, dir);
+    }
+    return object;
+  };
+  const QJsonValue none(QJsonValue::Undefined);
+  // Languages that are no BCP 47 tag: they would also reach the screen readers' attribute strings.
+  for (const QJsonValue &lang : {
+           QJsonValue(u""_s),
+           QJsonValue(u"en;language:fr"_s),
+           QJsonValue(u"a:b"_s),
+           QJsonValue(u"-en"_s),
+           QJsonValue(u"en-"_s),
+           QJsonValue(u"en--GB"_s),
+           QJsonValue(u"toolongsubtag"_s),
+           QJsonValue(u"é"_s),
+           QJsonValue(5),
+       }) {
+    QVERIFY2(refused(u"lang"_s, lang), qPrintable(lang.toString()));
+    QVERIFY2(refused(u"runs"_s, QJsonArray{run(1, 3, lang, none)}), qPrintable(lang.toString()));
+  }
+  QVERIFY(refused(u"dir"_s, u"ttb"_s));
+  QVERIFY(refused(u"dir"_s, true));
+  QVERIFY(refused(u"runs"_s, QJsonArray{run(1, 3, none, u"up"_s)}));
+  // Runs: in order, without overlapping, none empty, inside the text, ends between characters, each with a language or a direction.
+  QVERIFY(refused(u"runs"_s, QJsonArray{run(4, 6, u"en"_s, none), run(1, 3, u"en"_s, none)}));
+  QVERIFY(refused(u"runs"_s, QJsonArray{run(1, 4, u"en"_s, none), run(3, 6, u"en"_s, none)}));
+  QVERIFY(refused(u"runs"_s, QJsonArray{run(3, 3, u"en"_s, none)}));
+  QVERIFY(refused(u"runs"_s, QJsonArray{run(4, 7, u"en"_s, none)}));
+  QVERIFY(refused(u"runs"_s, QJsonArray{run(2, 4, u"en"_s, none)}));
+  QVERIFY(refused(u"runs"_s, QJsonArray{run(0, 2, u"en"_s, none)}));
+  QVERIFY(refused(u"runs"_s, QJsonArray{run(1, 3, none, none)}));
+  QVERIFY(refused(u"runs"_s, QJsonArray{QJsonObject{{u"start"_s, 1}}}));
+  QVERIFY(refused(u"runs"_s, QJsonObject{}));
+  // Line starts: from 0, increasing, within the text, between characters.
+  QVERIFY(refused(u"line_starts"_s, QJsonArray{}));
+  QVERIFY(refused(u"line_starts"_s, QJsonArray{1, 4}));
+  QVERIFY(refused(u"line_starts"_s, QJsonArray{0, 4, 4}));
+  QVERIFY(refused(u"line_starts"_s, QJsonArray{0, 4, 3}));
+  QVERIFY(refused(u"line_starts"_s, QJsonArray{0, 7}));
+  QVERIFY(refused(u"line_starts"_s, QJsonArray{0, 2}));
+  QVERIFY(refused(u"line_starts"_s, QJsonArray{0, 1.5}));
+  QVERIFY(!refused(u"line_starts"_s, QJsonArray{0, 6}));
+  // Runs and lines describe a node's own text: a node without text has none.
+  for (const QString &field : {u"runs"_s, u"line_starts"_s}) {
+    QJsonObject textless{{u"id"_s, 2}, {u"role"_s, u"table"_s}};
+    textless.insert(field, field == u"runs"_s ? QJsonArray{run(0, 1, u"en"_s, none)} : QJsonArray{0});
+    QVERIFY2(!parseAccessibleTree(textless, 1).has_value(), qPrintable(field));
+  }
+  // The tags that BCP 47 writes, of subtags up to eight letters and digits, pass.
+  for (const QString &tag : {u"en"_s, u"zh-Hant-TW"_s, u"sr-Latn"_s, u"de-CH-1996"_s, u"x-private1"_s}) {
+    QVERIFY2(isLanguageTag(tag), qPrintable(tag));
+  }
+}
+
+void TestProtocol::selectionsHitsAndClipboardItemsAreChecked() {
+  // The selection of query.a11y and a11y.update (§14.7 item 2): absent and null mean nothing is selected.
+  const QJsonObject position{{u"node"_s, 5}, {u"offset"_s, 2}};
+  const QJsonArray selection{QJsonObject{{u"anchor"_s, position}, {u"focus"_s, QJsonObject{{u"node"_s, 5}, {u"offset"_s, 0}}}}};
+  QVERIFY(matches(selection.at(0), u"A11ySelection"_s));
+  QCOMPARE(parseSelection(selection),
+           (std::vector<TextSelection>{{.anchor = {.node = 5, .offset = 2}, .focus = {.node = 5, .offset = 0}}}));
+  QCOMPARE(parseSelection(QJsonValue(QJsonValue::Undefined)), std::vector<TextSelection>{});
+  QCOMPARE(parseSelection(QJsonValue::Null), std::vector<TextSelection>{});
+  QCOMPARE(parseSelection(QJsonArray{}), std::vector<TextSelection>{});
+  for (const QJsonValue &wrong : {
+           QJsonValue(QJsonObject{}),
+           QJsonValue(QJsonArray{position}),
+           QJsonValue(QJsonArray{QJsonObject{{u"anchor"_s, position}}}),
+           QJsonValue(QJsonArray{QJsonObject{{u"anchor"_s, position}, {u"focus"_s, QJsonObject{{u"node"_s, 0}, {u"offset"_s, 0}}}}}),
+           QJsonValue(QJsonArray{QJsonObject{{u"anchor"_s, position}, {u"focus"_s, QJsonObject{{u"node"_s, 5}, {u"offset"_s, -1}}}}}),
+       }) {
+    QVERIFY(!parseSelection(wrong).has_value());
+  }
+  // The reply to query.hit (§14.4): a hit, with or without a character, or null on no page.
+  const QJsonObject hit{{u"hit"_s, QJsonObject{{u"node"_s, 5}, {u"caret"_s, 3}, {u"character"_s, 2}}}};
+  QVERIFY(matches(hit, u"HitReply"_s));
+  QCOMPARE(parseHitReply(hit), std::optional<std::optional<Hit>>(Hit{.node = 5, .caret = 3, .character = 2}));
+  const QJsonObject between{{u"hit"_s, QJsonObject{{u"node"_s, 5}, {u"caret"_s, 3}, {u"character"_s, QJsonValue::Null}}}};
+  QVERIFY(matches(between, u"HitReply"_s));
+  QCOMPARE(parseHitReply(between), std::optional<std::optional<Hit>>(Hit{.node = 5, .caret = 3, .character = std::nullopt}));
+  QCOMPARE(parseHitReply(QJsonObject{{u"hit"_s, QJsonValue::Null}}), std::optional<std::optional<Hit>>(std::optional<Hit>()));
+  for (const QJsonObject &wrong : {
+           QJsonObject{},
+           QJsonObject{{u"hit"_s, 5}},
+           QJsonObject{{u"hit"_s, QJsonObject{{u"node"_s, 5}, {u"caret"_s, 3}}}},
+           QJsonObject{{u"hit"_s, QJsonObject{{u"node"_s, 0}, {u"caret"_s, 3}, {u"character"_s, 2}}}},
+           QJsonObject{{u"hit"_s, QJsonObject{{u"node"_s, 5}, {u"caret"_s, -3}, {u"character"_s, 2}}}},
+           QJsonObject{{u"hit"_s, QJsonObject{{u"node"_s, 5}, {u"caret"_s, 3}, {u"character"_s, u"2"_s}}}},
+       }) {
+    QVERIFY(!parseHitReply(wrong).has_value());
+  }
+  // The reply to clipboard.copy (§14.5): items with a MIME type and a blob.
+  const QJsonObject items{{u"items"_s, QJsonArray{QJsonObject{{u"mime"_s, u"text/plain"_s}, {u"blob"_s, 8}}}}};
+  QVERIFY(matches(items, u"ClipboardItems"_s));
+  QCOMPARE(parseClipboardItems(items), (std::vector<ClipboardItem>{{.mime = u"text/plain"_s, .blob = 8}}));
+  QCOMPARE(parseClipboardItems(QJsonObject{{u"items"_s, QJsonArray{}}}), std::vector<ClipboardItem>{});
+  for (const QJsonObject &wrong : {
+           QJsonObject{},
+           QJsonObject{{u"items"_s, QJsonObject{}}},
+           QJsonObject{{u"items"_s, QJsonArray{QJsonObject{{u"mime"_s, u"text/plain"_s}}}}},
+           QJsonObject{{u"items"_s, QJsonArray{QJsonObject{{u"mime"_s, 1}, {u"blob"_s, 8}}}}},
+           QJsonObject{{u"items"_s, QJsonArray{QJsonObject{{u"mime"_s, u"text/plain"_s}, {u"blob"_s, -8}}}}},
+           QJsonObject{{u"items"_s, QJsonArray{QJsonObject{{u"mime"_s, u"text/plain"_s}, {u"blob"_s, 0.5}}}}},
+       }) {
+    QVERIFY(!parseClipboardItems(wrong).has_value());
+  }
+}
+
 void TestProtocol::replacingANodeKeepsTheTreeValid() {
   auto tree = parseAccessibleTree(sampleTree(), 2);
   if (!tree) {
@@ -573,6 +742,23 @@ void TestProtocol::inputPayloadsHaveTheProtocolsShape() {
   QVERIFY(!start.contains(u"selection"_s));
 
   QCOMPARE(toJson(BluRect{.x = -1, .y = 2, .width = 3, .height = 4}), rect(-1, 2, 3, 4));
+
+  // The messages of §14.4, which the schema's definitions accept once the session adds the document.
+  const auto withDocument = [](QJsonObject payload) {
+    payload.insert(u"doc_id"_s, 1);
+    return payload;
+  };
+  const QJsonObject replace = textPayload(u"x"_s, TextReplace{.node = 5, .start = 1, .end = 3});
+  QCOMPARE(replace, (QJsonObject{{u"text"_s, u"x"_s}, {u"replace"_s, QJsonObject{{u"node"_s, 5}, {u"start"_s, 1}, {u"end"_s, 3}}}}));
+  QVERIFY(matches(withDocument(replace), u"InputText"_s));
+  QCOMPARE(textPayload(u"typed"_s), (QJsonObject{{u"text"_s, u"typed"_s}}));
+  const QJsonObject select = selectPayload({.node = 5, .offset = 4}, {.node = 5, .offset = 1});
+  QCOMPARE(select, (QJsonObject{{u"anchor"_s, QJsonObject{{u"node"_s, 5}, {u"offset"_s, 4}}},
+                                {u"focus"_s, QJsonObject{{u"node"_s, 5}, {u"offset"_s, 1}}}}));
+  QVERIFY(matches(withDocument(select), u"InputSelect"_s));
+  const QJsonObject query = hitPayload(QPointF(12.5, -3));
+  QCOMPARE(query, (QJsonObject{{u"x"_s, 12.5}, {u"y"_s, -3.0}}));
+  QVERIFY(matches(withDocument(query), u"QueryHit"_s));
 }
 
 QTEST_GUILESS_MAIN(TestProtocol)

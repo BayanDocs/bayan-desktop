@@ -11,6 +11,7 @@
 #include <QtGui/QGuiApplication>
 #include <QtGui/QInputMethod>
 #include <QtGui/QKeyEvent>
+#include <QtGui/QKeySequence>
 #include <QtGui/QMouseEvent>
 #include <QtGui/QPointingDevice>
 #include <QtGui/QStyleHints>
@@ -88,9 +89,6 @@ int domButton(Qt::MouseButton button) {
     return 5;
   }
 }
-
-// The number of characters (Unicode code points) in a range of UTF-16 text.
-int characterCount(QStringView text) { return static_cast<int>(text.toUcs4().size()); }
 
 } // namespace
 
@@ -392,25 +390,28 @@ void DocumentCanvas::revealItemRect(const QRectF &rect) {
 
 int DocumentCanvas::accessibleCursorPosition() const { return accessibleCursor_; }
 
-void DocumentCanvas::deleteAroundCaret(int unitsBefore, int unitsAfter) {
-  // The engine deletes one character per key: count the characters the code units hold, in the editable text around the caret. The counts
-  // come from the input method, so only the text there is can be deleted; without editable text at the caret, nothing can.
-  const auto context = session_ != nullptr ? editContext() : std::nullopt;
-  if (!context) {
-    return;
+int DocumentCanvas::characterAt(QPointF itemPoint) const {
+  if (session_ == nullptr || !(zoom_ > 0.0)) {
+    return -1;
   }
-  const QStringView text(context->text);
-  const qsizetype cursor = context->cursor;
-  const qsizetype start = cursor - std::clamp<qsizetype>(unitsBefore, 0, cursor);
-  const qsizetype end = cursor + std::clamp<qsizetype>(unitsAfter, 0, text.size() - cursor);
-  const int before = characterCount(text.sliced(start, cursor - start));
-  const int after = characterCount(text.sliced(cursor, end - cursor));
-  for (int i = 0; i < before; ++i) {
-    session_->sendKey({.key = u"Backspace"_s, .code = u"Backspace"_s});
+  // The point in view space as the engine converts query.hit's and input.pointer's coordinates (engine protocol §7, §14.4):
+  // device-independent pixels from the view origin, times 19,050 over the zoom, rounded to the nearest BLU with halves away from zero; then
+  // into the page that holds it.
+  const QPointF view = geometry().viewPoint(itemPoint);
+  const double x = std::round(view.x() * static_cast<double>(protocol::kBluPerDip) / zoom_);
+  const double y = std::round(view.y() * static_cast<double>(protocol::kBluPerDip) / zoom_);
+  constexpr auto kLimit = static_cast<double>(protocol::kMaxCoordinate);
+  if (!(std::abs(x) <= kLimit) || !(std::abs(y) <= kLimit)) {
+    return -1;
   }
-  for (int i = 0; i < after; ++i) {
-    session_->sendKey({.key = u"Delete"_s, .code = u"Delete"_s});
+  const auto viewX = static_cast<qint64>(x);
+  const auto viewY = static_cast<qint64>(y);
+  for (const protocol::Page &page : session_->pages()) {
+    if (viewX >= page.x && viewX - page.x < page.width && viewY >= page.y && viewY - page.y < page.height) {
+      return accessibleText_.characterAt(page.index, viewX - page.x, viewY - page.y);
+    }
   }
+  return -1;
 }
 
 void DocumentCanvas::forgetDocument() {
@@ -459,14 +460,26 @@ void DocumentCanvas::onAccessibilityChanged() {
   const QString previousText = accessibleText_.text();
   const QString previousName = accessibleText_.name();
   const int previousCursor = accessibleCursor_;
+  const std::vector<AccessibleText::Selection> previousSelections = accessibleSelections_;
   accessibleText_ =
       session_ != nullptr && session_->accessibilityTree() ? AccessibleText(*session_->accessibilityTree()) : AccessibleText();
   accessibleCursor_ = 0;
-  if (const auto caret = session_ != nullptr ? session_->accessibilityCaret() : std::nullopt) {
-    accessibleCursor_ = accessibleText_.offsetOf(caret->node, caret->offset).value_or(0);
+  accessibleSelections_.clear();
+  if (session_ != nullptr) {
+    if (const auto caret = session_->accessibilityCaret()) {
+      accessibleCursor_ = accessibleText_.offsetOf(caret->node, caret->offset).value_or(0);
+    }
+    // The engine's selection, wherever both its ends lie in the text (engine protocol §14.7 item 2). A caret alone is no selection.
+    for (const protocol::TextSelection &selection : session_->accessibilitySelection()) {
+      const auto anchor = accessibleText_.offsetOf(selection.anchor.node, selection.anchor.offset);
+      const auto focus = accessibleText_.offsetOf(selection.focus.node, selection.focus.offset);
+      if (anchor && focus && *anchor != *focus) {
+        accessibleSelections_.push_back({.anchor = *anchor, .focus = *focus});
+      }
+    }
   }
   if (accessibleInterfaceActive_) {
-    // Tell the platform's screen readers what changed: the text first, then the caret, as text editors do.
+    // Tell the platform's screen readers what changed: the text first, then the caret and the selection, as text editors do.
     if (accessibleText_.name() != previousName) {
       QAccessibleEvent event(this, QAccessible::NameChanged);
       QAccessible::updateAccessibility(&event);
@@ -480,11 +493,18 @@ void DocumentCanvas::onAccessibilityChanged() {
       QAccessibleTextCursorEvent event(this, accessibleCursor_);
       QAccessible::updateAccessibility(&event);
     }
+    if (accessibleSelections_ != previousSelections) {
+      const auto [start, end] =
+          accessibleSelections_.empty() ? std::pair{accessibleCursor_, accessibleCursor_} : accessibleSelections_.front().ordered();
+      QAccessibleTextSelectionEvent event(this, start, end);
+      QAccessible::updateAccessibility(&event);
+    }
   }
   if (!ime_.composing()) {
     // During a composition the input method keeps seeing the text from before it started.
     updateInputMethod(Qt::ImEnabled | Qt::ImReadOnly | Qt::ImSurroundingText | Qt::ImCursorPosition | Qt::ImAnchorPosition |
-                      Qt::ImAbsolutePosition | Qt::ImTextBeforeCursor | Qt::ImTextAfterCursor);
+                      Qt::ImAbsolutePosition | Qt::ImTextBeforeCursor | Qt::ImTextAfterCursor | Qt::ImCurrentSelection |
+                      Qt::ImAnchorRectangle);
   }
 }
 
@@ -824,17 +844,25 @@ void DocumentCanvas::reportCompleteness(bool complete) {
 void DocumentCanvas::keyPressEvent(QKeyEvent *event) {
   // Engine protocol §14.3, as the web shell does it: a press goes to the engine as input.key exactly when it matches a binding of the UI
   // manifest's commands without shell_action, or a document key, matches no reserved key, and no input method is composing with it
-  // (KeyBindings, from the engine's key data for this platform and runtime). Typed text goes as input.text, never as input.key. Every other
-  // press goes on to Qt and the shell's own interface: Tab moves the keyboard focus out of the canvas, so the keyboard never gets stuck in
-  // it (ADR-0020 §5); the clipboard keys stay with Qt until DESK-005 wires them to the clipboard; and keys that no manifest binds yet, such
-  // as Control with =, - and 0 for zooming, do nothing here (§14.9: the document area before the canvas scrolls with the keys, and the zoom
-  // buttons zoom).
+  // (KeyBindings, from the engine's key data for this platform and runtime). Typed text goes as input.text, never as input.key. The
+  // clipboard's keys, which the manifest reserves for the shell, and the bindings of its commands with shell_action are carried out by the
+  // shell through the platform's clipboard (§14.5). Every other press goes on to Qt and the shell's own interface: Tab moves the keyboard
+  // focus out of the canvas, so the keyboard never gets stuck in it (ADR-0020 §5); and keys that no manifest binds yet, such as Control
+  // with =, - and 0 for zooming, do nothing here (§14.9: the document area before the canvas scrolls with the keys, and the zoom buttons
+  // zoom).
   if (session_ == nullptr || session_->documentId() <= 0) {
     event->ignore();
     return;
   }
   const KeyMappingOptions options = KeyMappingOptions::forPlatform();
   const protocol::KeyInput press = keyInput(*event, ime_.composing(), options);
+  if (const QString action = shellActionOf(*event, press); !action.isEmpty()) {
+    // A composition ends with its text committed, as a click ends it, before its text is copied or pasted over.
+    finishComposition();
+    session_->carryOutShellAction(action);
+    event->accept();
+    return;
+  }
   if (session_->keyBindings().sends(press)) {
     session_->sendKey(press);
     event->accept();
@@ -850,10 +878,49 @@ void DocumentCanvas::keyPressEvent(QKeyEvent *event) {
   event->ignore();
 }
 
-void DocumentCanvas::performImeAction(const ImeAction &action) {
+QString DocumentCanvas::shellActionOf(const QKeyEvent &event, const protocol::KeyInput &press) const {
+  if (session_ == nullptr) {
+    return {};
+  }
+  const KeyBindings &bindings = session_->keyBindings();
+  // The platform's clipboard keys, as far as the manifest reserves them for the shell (§14.5: "a reserved clipboard key"); v1's manifests
+  // reserve Mod+C, X and V, and on Windows and Linux also Control+Insert, Shift+Delete and Shift+Insert. Qt's standard sequences match
+  // more presses than that (Qt 6.12's qplatformtheme.cpp: Control+K and Control+Y on macOS, Control+Shift+Insert, F16, F18 and F20 on
+  // Linux, and the Copy, Cut and Paste keys of some keyboards). Those follow the engine's key rule like any other press (§14.3), so the
+  // shell never copies, cuts or reads the clipboard on a key that the engine did not leave to it.
+  if (bindings.reserves(press)) {
+    if (event.matches(QKeySequence::Copy)) {
+      return u"copy"_s;
+    }
+    if (event.matches(QKeySequence::Cut)) {
+      return u"cut"_s;
+    }
+    if (event.matches(QKeySequence::Paste)) {
+      return u"paste"_s;
+    }
+  }
+  // The bindings of the manifest's commands with a shell_action that the shell knows (§14.3 item 1).
+  return bindings.shellActionOf(press).value_or(QString());
+}
+
+void DocumentCanvas::performImeAction(const ImeAction &action, std::optional<EditContext> &context) {
+  // Text replaces the code units from start to end of the context, and the caret ends after it with nothing selected, as the engine does
+  // (engine protocol §14.4).
+  const auto replaced = [&context](int start, int end, const QString &text) {
+    if (context) {
+      context->text.replace(start, end - start, text);
+      context->cursor = start + static_cast<int>(text.size());
+      context->anchor = context->cursor;
+    }
+  };
   switch (action.kind) {
   case ImeAction::Kind::Start:
-    compositionContext_ = editContext();
+    // A composition that starts replaces the selection (§14.4): the input method sees the text without it until the composition ends.
+    if (context) {
+      const int start = std::min(context->anchor, context->cursor);
+      replaced(start, std::max(context->anchor, context->cursor), QString());
+    }
+    compositionContext_ = context;
     session_->sendComposition(protocol::CompositionPhase::Start);
     break;
   case ImeAction::Kind::Update:
@@ -864,14 +931,24 @@ void DocumentCanvas::performImeAction(const ImeAction &action) {
     compositionContext_.reset();
     break;
   case ImeAction::Kind::Commit:
+    // Committed text replaces the selection, or the composition, or is inserted at the caret.
     session_->sendText(action.text);
+    if (context) {
+      replaced(std::min(context->anchor, context->cursor), std::max(context->anchor, context->cursor), action.text);
+    }
     compositionContext_.reset();
     break;
-  case ImeAction::Kind::DeleteBefore:
-    deleteAroundCaret(action.length, 0);
-    break;
-  case ImeAction::Kind::DeleteAfter:
-    deleteAroundCaret(0, action.length);
+  case ImeAction::Kind::Replace:
+    // One input.text with the range it replaces, in the node's offsets: the range relative to the caret that Qt gives, in the text the
+    // input method sees (§14.4). Without editable text at the caret, or for a range entirely outside that text, there is nothing it could
+    // replace and nothing is sent, as for screen readers' edits outside the editable text.
+    if (context) {
+      if (const auto range = ImeTranslator::rangeFromCaret(context->text, context->cursor, action.replaceFrom, action.length)) {
+        const auto [start, end] = *range;
+        session_->sendText(action.text, protocol::TextReplace{.node = context->node, .start = start, .end = end});
+        replaced(start, end, action.text);
+      }
+    }
     break;
   }
 }
@@ -881,8 +958,10 @@ void DocumentCanvas::inputMethodEvent(QInputMethodEvent *event) {
     event->ignore();
     return;
   }
+  // The text the input method sees now; each action of the event changes it as the engine will, for the next one.
+  std::optional<EditContext> context = editContext();
   for (const ImeAction &action : ime_.translate(*event)) {
-    performImeAction(action);
+    performImeAction(action, context);
   }
   event->accept();
 }
@@ -924,7 +1003,27 @@ std::optional<DocumentCanvas::EditContext> DocumentCanvas::editContext() const {
   if (node == nullptr || !caret || !node->editable || !node->hasText) {
     return std::nullopt;
   }
-  return EditContext{.text = node->text, .cursor = std::clamp(caret->offset, 0, static_cast<int>(node->text.size()))};
+  const int length = static_cast<int>(node->text.size());
+  const int cursor = std::clamp(caret->offset, 0, length);
+  // The anchor of the engine's selection whose focus is the caret, if both its ends lie in this node (§14.7 item 2).
+  int anchor = cursor;
+  for (const protocol::TextSelection &selection : session_->accessibilitySelection()) {
+    if (selection.anchor.node == node->id && selection.focus.node == node->id && selection.focus.offset == caret->offset) {
+      anchor = std::clamp(selection.anchor.offset, 0, length);
+      break;
+    }
+  }
+  return EditContext{.node = node->id, .text = node->text, .cursor = cursor, .anchor = anchor};
+}
+
+std::optional<QRectF> DocumentCanvas::anchorItemRect(const EditContext &context) const {
+  const auto offset = accessibleText_.offsetOf(context.node, context.anchor);
+  const auto box = offset ? accessibleText_.characterBox(*offset) : std::nullopt;
+  const auto rect = box ? itemRectFor(box->page, box->rect) : std::nullopt;
+  if (!rect) {
+    return std::nullopt;
+  }
+  return QRectF(rect->left(), rect->top(), 0.0, rect->height());
 }
 
 QVariant DocumentCanvas::inputMethodQuery(Qt::InputMethodQuery query) const {
@@ -940,7 +1039,13 @@ QVariant DocumentCanvas::inputMethodQuery(Qt::InputMethodQuery query) const {
   case Qt::ImHints:
     return QVariant::fromValue(static_cast<int>(Qt::ImhMultiLine));
   case Qt::ImCursorRectangle:
+    return caret.value_or(QRectF());
   case Qt::ImAnchorRectangle:
+    if (context && context->anchor != context->cursor) {
+      if (const auto anchor = anchorItemRect(*context)) {
+        return *anchor;
+      }
+    }
     return caret.value_or(QRectF());
   case Qt::ImInputItemClipRectangle:
     return boundingRect();
@@ -952,14 +1057,19 @@ QVariant DocumentCanvas::inputMethodQuery(Qt::InputMethodQuery query) const {
   case Qt::ImSurroundingText:
     return context ? QVariant(context->text) : QVariant();
   case Qt::ImCursorPosition:
-  case Qt::ImAnchorPosition:
   case Qt::ImAbsolutePosition:
     return context ? QVariant(context->cursor) : QVariant();
+  case Qt::ImAnchorPosition:
+    return context ? QVariant(context->anchor) : QVariant();
   case Qt::ImTextBeforeCursor:
     return context ? QVariant(context->text.left(context->cursor)) : QVariant();
   case Qt::ImTextAfterCursor:
     return context ? QVariant(context->text.mid(context->cursor)) : QVariant();
   case Qt::ImCurrentSelection:
+    if (context) {
+      const int start = std::min(context->anchor, context->cursor);
+      return context->text.mid(start, std::max(context->anchor, context->cursor) - start);
+    }
     return QString();
   case Qt::ImEnterKeyType:
     return QVariant::fromValue(static_cast<int>(Qt::EnterKeyDefault));

@@ -66,14 +66,15 @@ bool KeyBindings::matches(const protocol::KeyEntry &entry, const protocol::KeyIn
   return !position.isEmpty() && position == wanted;
 }
 
+bool KeyBindings::reserves(const protocol::KeyInput &press) const {
+  return std::ranges::any_of(manifest_.reservedKeys, [&press](const protocol::KeyEntry &entry) { return matches(entry, press); });
+}
+
 bool KeyBindings::sends(const protocol::KeyInput &press) const {
-  if (press.composing) {
+  if (press.composing || reserves(press)) {
     return false;
   }
   const auto matching = [&press](const protocol::KeyEntry &entry) { return matches(entry, press); };
-  if (std::ranges::any_of(manifest_.reservedKeys, matching)) {
-    return false;
-  }
   // A command with shell_action is the shell's to carry out, whether the shell knows the action or not: its keys never go to the engine.
   const bool bound = std::ranges::any_of(manifest_.commands, [&matching](const protocol::ManifestCommand &command) {
     return !command.shellAction.has_value() && std::ranges::any_of(command.bindings, matching);
@@ -82,6 +83,19 @@ bool KeyBindings::sends(const protocol::KeyInput &press) const {
 }
 
 bool KeyBindings::knowsShellAction(const QString &action) { return action == u"copy"_s || action == u"cut"_s || action == u"paste"_s; }
+
+std::optional<QString> KeyBindings::shellActionOf(const protocol::KeyInput &press) const {
+  if (press.composing) {
+    return std::nullopt;
+  }
+  for (const protocol::ManifestCommand &command : manifest_.commands) {
+    if (command.shellAction && knowsShellAction(*command.shellAction) &&
+        std::ranges::any_of(command.bindings, [&press](const protocol::KeyEntry &binding) { return matches(binding, press); })) {
+      return command.shellAction;
+    }
+  }
+  return std::nullopt;
+}
 
 QStringList KeyBindings::labels(const QString &commandId) const {
   QStringList result;

@@ -14,7 +14,9 @@ ApplicationWindow {
     title: qsTr("BayanDocs")
     color: Theme.window
 
-    header: Ribbon {}
+    header: Ribbon {
+        session: window.session
+    }
 
     DocumentArea {
         id: documentArea

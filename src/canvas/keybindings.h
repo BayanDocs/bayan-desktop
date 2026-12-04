@@ -21,6 +21,7 @@
 #include <QtCore/QString>
 #include <QtCore/QStringList>
 
+#include <optional>
 #include <utility>
 
 namespace bayan {
@@ -33,11 +34,17 @@ public:
 
   // Whether the canvas sends this press to the engine as input.key (§14.3 item 2).
   [[nodiscard]] bool sends(const protocol::KeyInput &press) const;
+  // Whether the press matches one of the manifest's reserved keys, which stay with the shell or the operating system (§14.3 item 2),
+  // whether or not an input method is composing.
+  [[nodiscard]] bool reserves(const protocol::KeyInput &press) const;
   // Whether a press matches an entry of the key data (§14.3 item 3).
   [[nodiscard]] static bool matches(const protocol::KeyEntry &entry, const protocol::KeyInput &press);
-  // Whether the shell carries out a command with this shell_action: copy, cut and paste in v1 (DESK-005 wires them to the clipboard). A
+  // Whether the shell carries out a command with this shell_action: copy, cut and paste in v1, through the platform's clipboard (§14.5). A
   // command whose shell_action the shell does not know is neither offered nor are its keys sent (§14.3 item 1).
   [[nodiscard]] static bool knowsShellAction(const QString &action);
+  // The shell_action of a command whose binding the press matches, if the shell knows that action (§14.3 item 1); none for any other press
+  // and for a press during a composition.
+  [[nodiscard]] std::optional<QString> shellActionOf(const protocol::KeyInput &press) const;
   // The labels of a command's bindings, as the engine writes them for the platform ("Ctrl+B", "⌘B"), for wherever the interface shows the
   // command's shortcut: the shell never builds that text itself. Empty for an unknown command and for one the shell does not offer.
   [[nodiscard]] QStringList labels(const QString &commandId) const;
