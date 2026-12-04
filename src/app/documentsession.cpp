@@ -703,26 +703,28 @@ void DocumentSession::onCopyReply(bool ok, const QJsonObject &payload, const QJs
     fail();
     return;
   }
-  // Every blob of the reply is the shell's to release. Only the first item of each format that both sides list is read; the bytes go to the
-  // platform's clipboard unchanged (§14.5).
+  // Every blob of the reply is the shell's to release. Only the first item of each format that both sides list is read, whatever its
+  // blob: an item whose blob is 0 holds no bytes (§3.1), so that format is not written, and a later item of it is not read either. The
+  // bytes go to the platform's clipboard unchanged (§14.5).
   const QStringList formats = clipboard::exchangedFormats(clipboardFormats_);
+  QStringList seen;
   std::vector<clipboard::Item> contents;
   bool missing = false;
   for (const protocol::ClipboardItem &item : *items) {
-    if (item.blob == 0) {
-      continue;
-    }
-    const bool wanted = formats.contains(item.mime) &&
-                        std::ranges::none_of(contents, [&item](const clipboard::Item &read) { return read.mime == item.mime; });
-    if (wanted) {
-      std::optional<QByteArray> bytes = engine_.blob(item.blob);
-      if (bytes) {
-        contents.push_back(clipboard::Item{.mime = item.mime, .bytes = std::move(*bytes)});
-      } else {
-        missing = true;
+    if (formats.contains(item.mime) && !seen.contains(item.mime)) {
+      seen.append(item.mime);
+      if (item.blob != 0) {
+        std::optional<QByteArray> bytes = engine_.blob(item.blob);
+        if (bytes) {
+          contents.push_back(clipboard::Item{.mime = item.mime, .bytes = std::move(*bytes)});
+        } else {
+          missing = true;
+        }
       }
     }
-    engine_.releaseBlob(item.blob);
+    if (item.blob != 0) {
+      engine_.releaseBlob(item.blob);
+    }
   }
   if (missing) {
     // The engine named bytes it does not hold.

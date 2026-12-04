@@ -16,6 +16,8 @@
 #include <QtTest/QTest>
 
 #include <limits>
+#include <optional>
+#include <utility>
 
 using namespace Qt::StringLiterals;
 using namespace bayan;
@@ -463,8 +465,14 @@ void TestInput::reservedKeysAndShellActionsStayWithTheShell() {
   QVERIFY(!bindings.sends(keyPress(u"c"_s, u"KeyC"_s, ctrl)));
   QVERIFY(!bindings.sends(keyPress(u"="_s, u"Equal"_s, ctrl)));
   QVERIFY(!bindings.sends(keyPress(u"Backspace"_s, u"Backspace"_s, {}, true)));
-  // Without key data, nothing goes to the engine.
+  // Which presses the manifest reserves, as the entries match (§14.3 item 3), also while an input method composes.
+  QVERIFY(bindings.reserves(keyPress(u"Tab"_s, u"Tab"_s)));
+  QVERIFY(bindings.reserves(keyPress(u"Tab"_s, u"Tab"_s, {}, true)));
+  QVERIFY(!bindings.reserves(keyPress(u"Tab"_s, u"Tab"_s, ctrl)));
+  QVERIFY(!bindings.reserves(keyPress(u"c"_s, u"KeyC"_s, ctrl)));
+  // Without key data, nothing goes to the engine, and nothing is reserved.
   QVERIFY(!KeyBindings().sends(keyPress(u"Backspace"_s, u"Backspace"_s)));
+  QVERIFY(!KeyBindings().reserves(keyPress(u"Tab"_s, u"Tab"_s)));
   // The labels are the engine's; a command whose shell_action the shell does not know is not offered, so it shows none.
   QCOMPARE(bindings.labels(u"format.bold.toggle"_s), QStringList{u"label of b"_s});
   QCOMPARE(bindings.labels(u"edit.copy"_s), QStringList{u"label of c"_s});
@@ -583,22 +591,33 @@ void TestInput::replacingDuringACompositionEndsItFirst() {
 
 void TestInput::rangesFromTheCaretStayInTheTextAndKeepCharactersWhole() {
   // "ab😀cd" with the caret at 4, after the emoji, which is the code units 2 and 3 (engine protocol §14.4: start = caret + from).
+  using Range = std::optional<std::pair<int, int>>;
   const QString text = u"ab😀cd"_s;
-  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, -2, 2), std::pair(2, 4));
-  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, 0, 1), std::pair(4, 5));
-  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, 1, 0), std::pair(5, 5));
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, -2, 2), Range(std::pair(2, 4)));
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, 0, 1), Range(std::pair(4, 5)));
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, 1, 0), Range(std::pair(5, 5)));
   // An end inside the emoji widens the range to the whole character.
-  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, -1, 1), std::pair(2, 4));
-  QCOMPARE(ImeTranslator::rangeFromCaret(text, 1, 1, 2), std::pair(2, 4));
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, -1, 1), Range(std::pair(2, 4)));
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 1, 1, 2), Range(std::pair(2, 4)));
   // Ranges beyond either end stop there; the sums never overflow, however large the numbers. From the smallest int, the largest one ends
   // one code unit before the caret, inside the emoji, so the range takes the whole emoji.
   constexpr int kMin = std::numeric_limits<int>::min();
   constexpr int kMax = std::numeric_limits<int>::max();
-  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, -1'000'000, 2'000'000), std::pair(0, 6));
-  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, kMin, kMax), std::pair(0, 4));
-  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, kMax, kMax), std::pair(6, 6));
-  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, -9, 3), std::pair(0, 0));
-  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, 1, -7), std::pair(5, 5));
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, -1'000'000, 2'000'000), Range(std::pair(0, 6)));
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, kMin, kMax), Range(std::pair(0, 4)));
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, -5, 2), Range(std::pair(0, 1)));
+  // A range that holds none of the text's code units, and an insertion at a place outside it, denote nothing: there is nothing to replace.
+  // An insertion at either end is inside the text.
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, kMax, kMax), Range());
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, -9, 3), Range());
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, -5, 1), Range());
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, 2, 1), Range());
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, 3, 0), Range());
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, -5, 0), Range());
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, 2, 0), Range(std::pair(6, 6)));
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, -4, 0), Range(std::pair(0, 0)));
+  // A negative length counts as none.
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, 1, -7), Range(std::pair(5, 5)));
 }
 
 void TestInput::selectionNeverSplitsASurrogatePair() {

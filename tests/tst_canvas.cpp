@@ -18,12 +18,14 @@
 #include <QtCore/QJsonDocument>
 #include <QtCore/QList>
 #include <QtCore/QMimeData>
+#include <QtCore/QSet>
 #include <QtGui/QAccessible>
 #include <QtGui/QAccessibleEditableTextInterface>
 #include <QtGui/QAccessibleTextInterface>
 #include <QtGui/QClipboard>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QInputMethodEvent>
+#include <QtGui/QKeySequence>
 #include <QtGui/QStyleHints>
 #include <QtGui/QTextCharFormat>
 #include <QtQuick/QQuickWindow>
@@ -465,6 +467,7 @@ private slots:
   void textInputConformanceCasesGoThroughQtsInterfaces();
   void pasteReadsOnlyTheFormatsBothSidesList();
   void pasteReadsNothingWithoutAFormatInCommon();
+  void onlyTheReservedClipboardKeysAreTheShells();
   void copyAndCutWriteTheEnginesBytes();
   void copyCutAndPasteReachTheEnginesText();
   void destroyingTheWindowWhileTilesRenderIsSafe();
@@ -643,8 +646,9 @@ void TestCanvas::theWheelScrollsAndZooms() {
 void TestCanvas::onlyTheManifestsKeysGoToTheEngine() {
   // Engine protocol §14.3: a press goes to the engine as input.key exactly when the manifest's key data say so, which both engines resolve
   // for this platform: the document keys (Page Up, Page Down, Home, End and the arrows, with any modifiers, Escape) and the bindings
-  // (Control +B, or Command+B on macOS, which Qt reports as Control there). Typed text goes as input.text only. The clipboard keys are the
-  // shell's, which carries them out through the platform's clipboard (§14.5): clipboard.copy and input.paste, never input.key. Control with
+  // (Control +B, or Command+B on macOS, which Qt reports as Control there). Typed text goes as input.text only. The clipboard keys that the
+  // manifest reserves are the shell's, which carries them out through the platform's clipboard (§14.5): clipboard.copy and input.paste,
+  // never input.key (onlyTheReservedClipboardKeysAreTheShells checks the platform's other clipboard sequences). Control with
   // =, +, - or 0, which no manifest binds yet, Tab and the modifier keys themselves stay with Qt. The view neither scrolls nor zooms.
   const auto fixture = openDocument();
   QVERIFY(fixture);
@@ -1032,6 +1036,15 @@ void TestCanvas::replacementsStayInTheEditableText() {
   QVERIFY(setLine(*fixture, u"abcd"_s, 1, 1));
   sendIme(&canvas, QString(), {}, u"Z"_s, 0, std::numeric_limits<int>::max());
   QTRY_COMPARE(editableText(*fixture->session), u"aZ"_s);
+  // A range entirely outside the text, after it or before it, and an insertion beyond it, hold nothing to replace: nothing is sent.
+  QVERIFY(setLine(*fixture, u"abcd"_s, 2, 2));
+  SentMessages sent(*fixture->engine);
+  sendIme(&canvas, QString(), {}, QString(), 3, 4);
+  sendIme(&canvas, QString(), {}, u"W"_s, -5, 3);
+  sendIme(&canvas, QString(), {}, u"W"_s, 9, 0);
+  QTest::qWait(100);
+  QCOMPARE(sent.inputs(), QList<QJsonObject>());
+  QCOMPARE(lineState(*fixture->session), (LineState{.text = u"abcd"_s, .anchor = 2, .focus = 2}));
 }
 
 void TestCanvas::clickMovesTheCaret() {
@@ -1653,6 +1666,86 @@ void TestCanvas::pasteReadsNothingWithoutAFormatInCommon() {
     QTest::keyClick(fixture->window.get(), Qt::Key_X, Qt::ControlModifier);
     QCOMPARE(sent.of({u"clipboard.copy"_s}).size(), common ? 1 : 0);
   }
+}
+
+void TestCanvas::onlyTheReservedClipboardKeysAreTheShells() {
+  // Qt's sequences for copy, cut and paste (QKeySequence::Copy, Cut and Paste, from the platform theme's keyboard scheme) match more
+  // presses than the manifest reserves for the shell: the Copy, Cut and Paste keys of some keyboards in every scheme, and in Qt 6.12's
+  // macOS and X11 schemes also Control+K and Control+Y, or Control+Shift+Insert, F16, F18 and F20. Only a press that the manifest reserves
+  // copies, cuts or pastes (engine protocol §14.5); for every other one the shell sends no clipboard.copy or input.paste and does not read
+  // the clipboard, and the press follows the engine's key rule (§14.3). The test presses the bindings of every scheme, because the tests'
+  // platform plugin need not use this platform's scheme. Works with either engine.
+  const auto fixture = openDocument();
+  QVERIFY(fixture);
+  QTRY_VERIFY(!fixture->session->keyBindings().manifest().reservedKeys.empty());
+  QTest::qWait(300); // Lets a view.set scheduled while the document opened go out first.
+  // The clipboard keys that v1's manifests reserve for this platform (keys.json), as Qt reports them: on macOS, Qt's Control is Command.
+  QList<QKeyCombination> reserved{Qt::CTRL | Qt::Key_C, Qt::CTRL | Qt::Key_X, Qt::CTRL | Qt::Key_V};
+#ifndef Q_OS_MACOS
+  reserved += {Qt::CTRL | Qt::Key_Insert, Qt::SHIFT | Qt::Key_Insert, Qt::SHIFT | Qt::Key_Delete};
+#endif
+  // Every binding of Qt 6.12's Copy, Cut and Paste sequences in any keyboard scheme (qplatformtheme.cpp, lines 205 to 219).
+  struct Press {
+    QKeyCombination combination;
+    QKeySequence::StandardKey standard;
+    QString action;
+  };
+  const std::vector<Press> presses{
+      {.combination = Qt::CTRL | Qt::Key_C, .standard = QKeySequence::Copy, .action = u"copy"_s},
+      {.combination = Qt::CTRL | Qt::Key_Insert, .standard = QKeySequence::Copy, .action = u"copy"_s},
+      {.combination = QKeyCombination(Qt::Key_F16), .standard = QKeySequence::Copy, .action = u"copy"_s},
+      {.combination = QKeyCombination(Qt::Key_Copy), .standard = QKeySequence::Copy, .action = u"copy"_s},
+      {.combination = Qt::CTRL | Qt::Key_X, .standard = QKeySequence::Cut, .action = u"cut"_s},
+      {.combination = Qt::SHIFT | Qt::Key_Delete, .standard = QKeySequence::Cut, .action = u"cut"_s},
+      {.combination = QKeyCombination(Qt::Key_F20), .standard = QKeySequence::Cut, .action = u"cut"_s},
+      {.combination = Qt::META | Qt::Key_K, .standard = QKeySequence::Cut, .action = u"cut"_s},
+      {.combination = QKeyCombination(Qt::Key_Cut), .standard = QKeySequence::Cut, .action = u"cut"_s},
+      {.combination = Qt::CTRL | Qt::Key_V, .standard = QKeySequence::Paste, .action = u"paste"_s},
+      {.combination = Qt::SHIFT | Qt::Key_Insert, .standard = QKeySequence::Paste, .action = u"paste"_s},
+      {.combination = Qt::CTRL | Qt::SHIFT | Qt::Key_Insert, .standard = QKeySequence::Paste, .action = u"paste"_s},
+      {.combination = QKeyCombination(Qt::Key_F18), .standard = QKeySequence::Paste, .action = u"paste"_s},
+      {.combination = Qt::META | Qt::Key_Y, .standard = QKeySequence::Paste, .action = u"paste"_s},
+      {.combination = QKeyCombination(Qt::Key_Paste), .standard = QKeySequence::Paste, .action = u"paste"_s},
+  };
+  // The tests' platform matches no other press with these sequences.
+  for (const QKeySequence::StandardKey standard : {QKeySequence::Copy, QKeySequence::Cut, QKeySequence::Paste}) {
+    for (const QKeySequence &sequence : QKeySequence::keyBindings(standard)) {
+      const auto listed = [&sequence, standard](const Press &press) {
+        return press.standard == standard && QKeySequence(press.combination) == sequence;
+      };
+      QVERIFY2(std::ranges::any_of(presses, listed), qPrintable(sequence.toString()));
+    }
+  }
+  SentMessages sent(*fixture->engine);
+  QSet<QString> carriedOut;
+  int extras = 0;
+  for (const Press &press : presses) {
+    const QString name = QKeySequence(press.combination).toString();
+    // The shell's when the manifest reserves the press and this platform's sequence matches it.
+    const bool shells =
+        reserved.contains(press.combination) && QKeySequence::keyBindings(press.standard).contains(QKeySequence(press.combination));
+    const auto asked = offerOnTheClipboard(u"text"_s);
+    sent.clear();
+    // Without text, as the canvas names a key from its code then: keyClick asks QtTest for the text of keys like Copy, which have none.
+    QTest::sendKeyEvent(QTest::Click, fixture->window.get(), press.combination.key(), QString(), press.combination.keyboardModifiers());
+    const QList<QJsonObject> clipboard = sent.of({u"clipboard.copy"_s, u"input.paste"_s});
+    if (!shells) {
+      QVERIFY2(clipboard.isEmpty() && asked->isEmpty(), qPrintable(name));
+      ++extras;
+      continue;
+    }
+    if (press.action == u"paste"_s) {
+      QVERIFY2(clipboard.size() == 1 && clipboard.constFirst().value(u"type"_s) == u"input.paste"_s, qPrintable(name));
+      QVERIFY2(*asked == QStringList{u"text/plain"_s}, qPrintable(name));
+    } else {
+      const QJsonObject copy{{u"type"_s, u"clipboard.copy"_s}, {u"payload"_s, QJsonObject{{u"cut"_s, press.action == u"cut"_s}}}};
+      QVERIFY2(clipboard == QList<QJsonObject>{copy}, qPrintable(name));
+      QVERIFY2(asked->isEmpty(), qPrintable(name));
+    }
+    carriedOut.insert(press.action);
+  }
+  QCOMPARE(carriedOut, (QSet<QString>{u"copy"_s, u"cut"_s, u"paste"_s}));
+  QVERIFY(extras >= 9);
 }
 
 void TestCanvas::copyAndCutWriteTheEnginesBytes() {

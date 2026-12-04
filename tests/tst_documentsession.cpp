@@ -1441,6 +1441,25 @@ void TestDocumentSession::copyRepliesAreCheckedAndTheirBlobsReleased() {
     QCOMPARE(open->session->status(), Status::Ready);
   }
   {
+    // The first item of each format is the one read, whatever its blob: a first text/plain item without bytes (blob 0) writes nothing, and
+    // the second text/plain item is released without being read.
+    const auto open = openSession(config);
+    QVERIFY(open);
+    const SentLog sent(*open->engine);
+    open->session->copy();
+    QTRY_VERIFY(sent.lastIdOf(u"clipboard.copy"_s) > 0);
+    const bayan::BlobId second = open->engine->putBlob("second"_ba);
+    const QJsonArray list{
+        QJsonObject{{u"mime"_s, u"text/plain"_s}, {u"blob"_s, 0}},
+        QJsonObject{{u"mime"_s, u"text/plain"_s}, {u"blob"_s, static_cast<qint64>(second)}},
+    };
+    const QJsonObject items{{u"items"_s, list}};
+    QVERIFY(deliver(*open->engine, replyTo(sent.lastIdOf(u"clipboard.copy"_s), items), u"clipboard.copy"_s));
+    QTRY_VERIFY(!open->engine->blob(second));
+    QCOMPARE(QGuiApplication::clipboard()->text(), u"kept"_s);
+    QCOMPARE(open->session->status(), Status::Ready);
+  }
+  {
     // A blob that the engine does not hold.
     const auto open = openSession(config);
     QVERIFY(open);

@@ -39,15 +39,21 @@ std::pair<int, int> ImeTranslator::selectionOf(const QString &preedit, const QLi
   return {length, length};
 }
 
-std::pair<int, int> ImeTranslator::rangeFromCaret(const QString &text, int caret, qint64 from, qint64 length) {
+std::optional<std::pair<int, int>> ImeTranslator::rangeFromCaret(const QString &text, int caret, qint64 from, qint64 length) {
   const auto size = static_cast<qint64>(text.size());
   // In 64 bits, so that no sum of Qt's ints can overflow.
-  const qint64 start = std::clamp(qint64{caret} + from, qint64{0}, size);
-  const qint64 end = std::clamp(qint64{caret} + from + std::max<qint64>(length, 0), start, size);
+  const qint64 first = qint64{caret} + from;
+  const qint64 last = first + std::max<qint64>(length, 0);
+  const bool outside = first == last ? first < 0 || first > size : last <= 0 || first >= size;
+  if (outside) {
+    return std::nullopt;
+  }
+  const qint64 start = std::clamp(first, qint64{0}, size);
+  const qint64 end = std::clamp(last, start, size);
   const auto splits = [&text](qint64 offset) {
     return offset > 0 && offset < text.size() && text.at(offset).isLowSurrogate() && text.at(offset - 1).isHighSurrogate();
   };
-  return {static_cast<int>(splits(start) ? start - 1 : start), static_cast<int>(splits(end) ? end + 1 : end)};
+  return std::pair(static_cast<int>(splits(start) ? start - 1 : start), static_cast<int>(splits(end) ? end + 1 : end));
 }
 
 std::vector<ImeAction> ImeTranslator::translate(const QInputMethodEvent &event) {

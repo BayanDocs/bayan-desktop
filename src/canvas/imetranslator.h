@@ -23,6 +23,8 @@
 #include <QtGui/QInputMethodEvent>
 
 #include <cstdint>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace bayan {
@@ -59,8 +61,9 @@ public:
   // cursor, otherwise the end of the text. Never splits a surrogate pair.
   [[nodiscard]] static std::pair<int, int> selectionOf(const QString &preedit, const QList<QInputMethodEvent::Attribute> &attributes);
   // The range of text that a replacement relative to the caret denotes (engine protocol §14.4): from caret + from, length code units long,
-  // limited to the text and widened to whole characters where an end would split a surrogate pair.
-  [[nodiscard]] static std::pair<int, int> rangeFromCaret(const QString &text, int caret, qint64 from, qint64 length);
+  // limited to the text and widened to whole characters where an end would split a surrogate pair. Nothing for a range that holds none of
+  // the text's code units, or for an insertion (length 0) at a place outside it: there is nothing there to replace.
+  [[nodiscard]] static std::optional<std::pair<int, int>> rangeFromCaret(const QString &text, int caret, qint64 from, qint64 length);
 
 private:
   bool composing_ = false;

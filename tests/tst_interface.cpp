@@ -161,6 +161,11 @@ QString accessibleName(QObject *object) {
   return accessible != nullptr ? accessible->text(QAccessible::Name) : u"<no accessible interface>"_s;
 }
 
+QString accessibleDescription(QObject *object) {
+  QAccessibleInterface *accessible = QAccessible::queryAccessibleInterface(object);
+  return accessible != nullptr ? accessible->text(QAccessible::Description) : u"<no accessible interface>"_s;
+}
+
 // The text items of the interface's own QML files (module Bayan.Desktop) under root, not those inside Qt Quick Controls' styles.
 QList<QQuickItem *> interfaceTexts(QQuickItem *root) {
   QList<QQuickItem *> texts;
@@ -565,6 +570,24 @@ void TestInterface::theRibbonCarriesOutTheClipboardCommands() {
   QTRY_COMPARE(sent, (QStringList{u"input.paste"_s, u"clipboard.copy"_s, u"clipboard.copy"_s}));
   QVERIFY(ui->canvas->hasActiveFocus());
   ui->engine->setSentObserverForTesting({});
+  // Each button's shortcuts, as the engine writes them for the platform, are its accessible description and its tooltip, which shows them
+  // as plain text (threat T18) while the keyboard focus is on the button.
+  for (const auto &[button, id] : {std::pair(cut, u"edit.cut"_s), std::pair(copy, u"edit.copy"_s), std::pair(paste, u"edit.paste"_s)}) {
+    const QString shortcuts = ui->session->keyBindings().labels(id).join(u", "_s);
+    QVERIFY2(!shortcuts.isEmpty(), qPrintable(id));
+    QCOMPARE(accessibleDescription(button), shortcuts);
+    auto *tip = button->findChild<QObject *>(u"shortcuts"_s);
+    QVERIFY2(tip != nullptr, qPrintable(id));
+    const auto *label = qvariant_cast<QQuickItem *>(tip->property("contentItem"));
+    QVERIFY2(label != nullptr, qPrintable(id));
+    QCOMPARE(label->property("text").toString(), shortcuts);
+    QCOMPARE(label->property("textFormat").toInt(), static_cast<int>(Qt::PlainText));
+    QVERIFY(!tip->property("visible").toBool());
+    button->forceActiveFocus(Qt::TabFocusReason);
+    QTRY_VERIFY2(tip->property("visible").toBool(), qPrintable(id));
+    ui->canvas->forceActiveFocus(Qt::OtherFocusReason);
+    QTRY_VERIFY2(!tip->property("visible").toBool(), qPrintable(id));
+  }
 }
 
 QTEST_MAIN(TestInterface)

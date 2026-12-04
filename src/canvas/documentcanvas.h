@@ -253,8 +253,8 @@ private:
   [[nodiscard]] std::optional<EditContext> editContext() const;
   // Where the selection's anchor of an edit context lies, in the canvas's coordinates: the left edge of its character's box.
   [[nodiscard]] std::optional<QRectF> anchorItemRect(const EditContext &context) const;
-  // The shell action (copy, cut or paste) that a key press asks for: the platform's clipboard keys, or a binding of a command of the UI
-  // manifest with shell_action (engine protocol §14.3, §14.5); empty for any other press.
+  // The shell action (copy, cut or paste) that a key press asks for: the platform's clipboard keys that the UI manifest reserves, or a
+  // binding of a command of the manifest with shell_action (engine protocol §14.3, §14.5); empty for any other press.
   [[nodiscard]] QString shellActionOf(const QKeyEvent &event, const protocol::KeyInput &press) const;
   void pointerPressed(QMouseEvent *event);
   void sendPointer(protocol::PointerKind kind, const QMouseEvent &event);

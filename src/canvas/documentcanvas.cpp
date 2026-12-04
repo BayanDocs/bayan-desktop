@@ -879,18 +879,28 @@ void DocumentCanvas::keyPressEvent(QKeyEvent *event) {
 }
 
 QString DocumentCanvas::shellActionOf(const QKeyEvent &event, const protocol::KeyInput &press) const {
-  // The platform's own clipboard keys: Mod+C, X and V, and on Windows and Linux also Control+Insert, Shift+Delete and Shift+Insert, which
-  // the manifest's reserved keys keep for the shell (§14.3).
-  if (event.matches(QKeySequence::Copy)) {
-    return u"copy"_s;
+  if (session_ == nullptr) {
+    return {};
   }
-  if (event.matches(QKeySequence::Cut)) {
-    return u"cut"_s;
+  const KeyBindings &bindings = session_->keyBindings();
+  // The platform's clipboard keys, as far as the manifest reserves them for the shell (§14.5: "a reserved clipboard key"); v1's manifests
+  // reserve Mod+C, X and V, and on Windows and Linux also Control+Insert, Shift+Delete and Shift+Insert. Qt's standard sequences match
+  // more presses than that (Qt 6.12's qplatformtheme.cpp: Control+K and Control+Y on macOS, Control+Shift+Insert, F16, F18 and F20 on
+  // Linux, and the Copy, Cut and Paste keys of some keyboards). Those follow the engine's key rule like any other press (§14.3), so the
+  // shell never copies, cuts or reads the clipboard on a key that the engine did not leave to it.
+  if (bindings.reserves(press)) {
+    if (event.matches(QKeySequence::Copy)) {
+      return u"copy"_s;
+    }
+    if (event.matches(QKeySequence::Cut)) {
+      return u"cut"_s;
+    }
+    if (event.matches(QKeySequence::Paste)) {
+      return u"paste"_s;
+    }
   }
-  if (event.matches(QKeySequence::Paste)) {
-    return u"paste"_s;
-  }
-  return session_ != nullptr ? session_->keyBindings().shellActionOf(press).value_or(QString()) : QString();
+  // The bindings of the manifest's commands with a shell_action that the shell knows (§14.3 item 1).
+  return bindings.shellActionOf(press).value_or(QString());
 }
 
 void DocumentCanvas::performImeAction(const ImeAction &action, std::optional<EditContext> &context) {
@@ -930,11 +940,14 @@ void DocumentCanvas::performImeAction(const ImeAction &action, std::optional<Edi
     break;
   case ImeAction::Kind::Replace:
     // One input.text with the range it replaces, in the node's offsets: the range relative to the caret that Qt gives, in the text the
-    // input method sees (§14.4). Without editable text at the caret there is nothing it could replace.
+    // input method sees (§14.4). Without editable text at the caret, or for a range entirely outside that text, there is nothing it could
+    // replace and nothing is sent, as for screen readers' edits outside the editable text.
     if (context) {
-      const auto [start, end] = ImeTranslator::rangeFromCaret(context->text, context->cursor, action.replaceFrom, action.length);
-      session_->sendText(action.text, protocol::TextReplace{.node = context->node, .start = start, .end = end});
-      replaced(start, end, action.text);
+      if (const auto range = ImeTranslator::rangeFromCaret(context->text, context->cursor, action.replaceFrom, action.length)) {
+        const auto [start, end] = *range;
+        session_->sendText(action.text, protocol::TextReplace{.node = context->node, .start = start, .end = end});
+        replaced(start, end, action.text);
+      }
     }
     break;
   }

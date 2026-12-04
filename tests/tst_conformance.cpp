@@ -556,7 +556,9 @@ void TestConformance::textInputCases() {
       ImeTranslator ime;
       const std::vector<ImeAction> actions = ime.translate(event);
       QVERIFY2(actions.size() == 1 && actions.front().kind == ImeAction::Kind::Replace, qPrintable(id));
-      const auto [from, to] = ImeTranslator::rangeFromCaret(text, focus, actions.front().replaceFrom, actions.front().length);
+      const auto fromCaret = ImeTranslator::rangeFromCaret(text, focus, actions.front().replaceFrom, actions.front().length);
+      QVERIFY2(fromCaret.has_value(), qPrintable(id + u": the range lies outside the text"_s));
+      const auto [from, to] = fromCaret.value_or(std::pair(0, 0));
       const protocol::TextReplace range{.node = static_cast<quint64>(node), .start = from, .end = to};
       message = QJsonObject{{u"type"_s, u"input.text"_s}, {u"payload"_s, protocol::textPayload(actions.front().text, range)}};
     } else if (kind == u"insert"_s) {

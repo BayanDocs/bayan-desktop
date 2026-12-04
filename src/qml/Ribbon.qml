@@ -62,6 +62,10 @@ Rectangle {
                         enabled: ribbon.session.status === DocumentSession.Status.Ready
                         focusPolicy: Qt.TabFocus
                         Accessible.name: commandButton.modelData.label
+                        // The command's shortcuts as the engine writes them for the platform ("Ctrl+C", "⌘C"), which the shell never
+                        // builds: screen readers read them as the button's description, and they show while the pointer rests on the
+                        // button or the keyboard focus is on it.
+                        Accessible.description: commandButton.modelData.shortcuts
                         onClicked: ribbon.session.carryOut(commandButton.modelData.id)
 
                         contentItem: Label {
@@ -71,6 +75,21 @@ Rectangle {
                             opacity: commandButton.enabled ? 1 : 0.5
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
+                        }
+
+                        ToolTip {
+                            id: shortcutTip
+
+                            objectName: "shortcuts"
+                            text: commandButton.modelData.shortcuts
+                            visible: (commandButton.hovered || commandButton.visualFocus) && shortcutTip.text !== ""
+                            delay: Application.styleHints.mousePressAndHoldInterval
+
+                            contentItem: Label {
+                                text: shortcutTip.text
+                                textFormat: Text.PlainText
+                                color: shortcutTip.palette.toolTipText
+                            }
                         }
                     }
                 }

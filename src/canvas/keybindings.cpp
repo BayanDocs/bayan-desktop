@@ -66,14 +66,15 @@ bool KeyBindings::matches(const protocol::KeyEntry &entry, const protocol::KeyIn
   return !position.isEmpty() && position == wanted;
 }
 
+bool KeyBindings::reserves(const protocol::KeyInput &press) const {
+  return std::ranges::any_of(manifest_.reservedKeys, [&press](const protocol::KeyEntry &entry) { return matches(entry, press); });
+}
+
 bool KeyBindings::sends(const protocol::KeyInput &press) const {
-  if (press.composing) {
+  if (press.composing || reserves(press)) {
     return false;
   }
   const auto matching = [&press](const protocol::KeyEntry &entry) { return matches(entry, press); };
-  if (std::ranges::any_of(manifest_.reservedKeys, matching)) {
-    return false;
-  }
   // A command with shell_action is the shell's to carry out, whether the shell knows the action or not: its keys never go to the engine.
   const bool bound = std::ranges::any_of(manifest_.commands, [&matching](const protocol::ManifestCommand &command) {
     return !command.shellAction.has_value() && std::ranges::any_of(command.bindings, matching);

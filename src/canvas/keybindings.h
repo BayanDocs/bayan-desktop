@@ -34,6 +34,9 @@ public:
 
   // Whether the canvas sends this press to the engine as input.key (§14.3 item 2).
   [[nodiscard]] bool sends(const protocol::KeyInput &press) const;
+  // Whether the press matches one of the manifest's reserved keys, which stay with the shell or the operating system (§14.3 item 2),
+  // whether or not an input method is composing.
+  [[nodiscard]] bool reserves(const protocol::KeyInput &press) const;
   // Whether a press matches an entry of the key data (§14.3 item 3).
   [[nodiscard]] static bool matches(const protocol::KeyEntry &entry, const protocol::KeyInput &press);
   // Whether the shell carries out a command with this shell_action: copy, cut and paste in v1, through the platform's clipboard (§14.5). A
