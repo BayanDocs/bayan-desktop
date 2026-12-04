@@ -1,5 +1,5 @@
-// The engine's protocol data as C++ values: the handshake, the UI manifest's key data, pages, overlays, the accessibility tree and input
-// events (engine protocol §5, §6, §7, §14).
+// The engine's protocol data as C++ values: the handshake, the UI manifest's key data, pages, overlays, the accessibility tree with its
+// languages, directions, lines and selection, text positions and hits, clipboard items and input events (engine protocol §5, §6, §7, §14).
 //
 // The shell receives these as JSON and keeps them only to draw and to relay: it places pages and overlays where the engine says, and hands
 // the accessibility tree to the platform's screen readers. It never derives document behaviour from them (ADR-0013 §3). Every parser checks
@@ -42,6 +42,9 @@ struct Welcome {
   QString engineVersion;
   qint64 layoutEpoch = 0;
   QStringList features;
+  // The clipboard formats that the engine reads and writes, as MIME types, preferred first (§14.5); none from an engine of v1 before
+  // CORE-014, which leaves the field out.
+  QStringList clipboardFormats;
 };
 [[nodiscard]] std::optional<Welcome> parseWelcome(const QJsonObject &payload);
 
@@ -143,6 +146,23 @@ struct CharBox {
   friend bool operator==(const CharBox &, const CharBox &) = default;
 };
 
+// The direction of text (§14.7 item 2).
+enum class TextDirection : std::uint8_t { Ltr, Rtl };
+
+// A part of a node's own text whose language or direction differs from the node's (§14.7 item 2): the code units from start to end, with
+// the part's language (empty where it keeps the node's) and direction (none where it keeps the node's), at least one of them given.
+struct TextRun {
+  int start = 0;
+  int end = 0;
+  QString lang;
+  std::optional<TextDirection> dir;
+  friend bool operator==(const TextRun &, const TextRun &) = default;
+};
+
+// Whether a string is a language tag as BCP 47 writes one (§14.7 item 2): subtags of one to eight ASCII letters and digits, joined by
+// hyphens. The shell passes it to the platform's screen readers inside attribute strings, so nothing else may get through.
+[[nodiscard]] bool isLanguageTag(const QString &tag);
+
 // A node of the engine's accessibility tree (§6.6). Its children are named by their identifiers, in reading order; the tree holds them.
 // The engine may give a node with only a part of its children, when the whole would not fit into one message (§14.7 item 1): such a node
 // has childCount, its number of children, and childIndices, the index of each child that the tree holds, in the order of children. The
@@ -158,6 +178,15 @@ struct AccessibleNode {
   bool editable = false;
   std::optional<PageRect> bounds;
   std::vector<CharBox> chars;
+  // The node's language (a BCP 47 tag) and direction where it sets them, which its descendants inherit unless they set their own; the
+  // document node always has both. Empty and none where the node sets nothing, as in the trees of engines before CORE-014 (§14.7 item 2).
+  QString lang;
+  std::optional<TextDirection> dir;
+  // The parts of its text whose language or direction differ from the node's, in order and without overlapping.
+  std::vector<TextRun> runs;
+  // The offsets in its text at which its lines start, as laid out, from 0 in increasing order; empty where the engine gives none, in which
+  // case the shell does not know its lines.
+  std::vector<int> lineStarts;
   std::vector<quint64> children;
   std::optional<quint32> childCount;
   std::vector<quint32> childIndices;
@@ -177,6 +206,43 @@ struct AccessibleCaret {
   quint64 node = 0;
   int offset = 0;
   friend bool operator==(const AccessibleCaret &, const AccessibleCaret &) = default;
+};
+
+// A text position (§14.4): an accessibility node and a UTF-16 offset into its text, as the accessibility caret is.
+using TextPosition = AccessibleCaret;
+
+// A selected range of text (§14.4, §14.7 item 2): from anchor, the end that stays when the selection is extended, to focus, where the
+// caret is.
+struct TextSelection {
+  TextPosition anchor{};
+  TextPosition focus{};
+  friend bool operator==(const TextSelection &, const TextSelection &) = default;
+};
+
+// The range of a node's text that input.text replaces (§14.4): from start to end, in UTF-16 code units of the node's text as the engine
+// last sent it; equal ends insert.
+struct TextReplace {
+  quint64 node = 0;
+  int start = 0;
+  int end = 0;
+  friend bool operator==(const TextReplace &, const TextReplace &) = default;
+};
+
+// What query.hit answers for a point on a page (§14.4): the node, the caret position nearest to the point, and the character whose box
+// holds the point, if any.
+struct Hit {
+  quint64 node = 0;
+  int caret = 0;
+  std::optional<int> character;
+  friend bool operator==(const Hit &, const Hit &) = default;
+};
+
+// One format of the clipboard's content in the reply to clipboard.copy (§14.5): its MIME type and the blob that holds its bytes, which the
+// shell releases (0 for bytes that could not be stored).
+struct ClipboardItem {
+  QString mime;
+  quint64 blob = 0;
+  friend bool operator==(const ClipboardItem &, const ClipboardItem &) = default;
 };
 
 // The limits of an accessibility tree (engine protocol §13, §14.7 item 1), which the engine keeps: at most 64 levels deep, the document
@@ -253,6 +319,13 @@ private:
 [[nodiscard]] std::optional<AccessibleTree> parseAccessibleTree(const QJsonValue &value, int pageCount, int rootLevel = 1);
 // The caret of query.a11y and a11y.update: an object, or null for "no caret" (the outer optional is empty if the value is malformed).
 [[nodiscard]] std::optional<std::optional<AccessibleCaret>> parseAccessibleCaret(const QJsonValue &value);
+// The selection of query.a11y and a11y.update (§14.7 item 2): its ranges, none when nothing is selected. An engine of v1 before CORE-014
+// leaves the field out, and null counts the same: nothing is selected. Nothing if the value is malformed.
+[[nodiscard]] std::optional<std::vector<TextSelection>> parseSelection(const QJsonValue &value);
+// The reply to query.hit (§14.4): the hit, or none when the point is on no page. Nothing if the payload is malformed.
+[[nodiscard]] std::optional<std::optional<Hit>> parseHitReply(const QJsonObject &payload);
+// The items of the reply to clipboard.copy (§14.5). Nothing if the payload is malformed.
+[[nodiscard]] std::optional<std::vector<ClipboardItem>> parseClipboardItems(const QJsonObject &payload);
 
 // The modifier keys of an input event, with the meanings of the DOM's KeyboardEvent (§6.5): meta is Command on macOS and the Windows key
 // on Windows.
@@ -295,5 +368,13 @@ enum class CompositionPhase : std::uint8_t { Start, Update, End };
 [[nodiscard]] QJsonObject pointerPayload(const PointerInput &pointer);
 [[nodiscard]] QJsonObject compositionPayload(CompositionPhase phase, const QString &text, int selectionStart, int selectionEnd);
 [[nodiscard]] QJsonObject toJson(const BluRect &rect);
+[[nodiscard]] QJsonObject toJson(const TextPosition &position);
+// input.text (§6.5, §14.4): the text, replacing a range of a node's text if replace is given, otherwise the selection, or inserted at the
+// caret when nothing is selected.
+[[nodiscard]] QJsonObject textPayload(const QString &text, const std::optional<TextReplace> &replace = std::nullopt);
+// input.select (§14.4): the selection from anchor to focus, a caret where they are equal.
+[[nodiscard]] QJsonObject selectPayload(const TextPosition &anchor, const TextPosition &focus);
+// query.hit (§14.4): a point in device-independent pixels from the view origin, as input.pointer gives it.
+[[nodiscard]] QJsonObject hitPayload(QPointF viewPoint);
 
 } // namespace bayan::protocol

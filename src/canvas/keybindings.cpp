@@ -83,6 +83,19 @@ bool KeyBindings::sends(const protocol::KeyInput &press) const {
 
 bool KeyBindings::knowsShellAction(const QString &action) { return action == u"copy"_s || action == u"cut"_s || action == u"paste"_s; }
 
+std::optional<QString> KeyBindings::shellActionOf(const protocol::KeyInput &press) const {
+  if (press.composing) {
+    return std::nullopt;
+  }
+  for (const protocol::ManifestCommand &command : manifest_.commands) {
+    if (command.shellAction && knowsShellAction(*command.shellAction) &&
+        std::ranges::any_of(command.bindings, [&press](const protocol::KeyEntry &binding) { return matches(binding, press); })) {
+      return command.shellAction;
+    }
+  }
+  return std::nullopt;
+}
+
 QStringList KeyBindings::labels(const QString &commandId) const {
   QStringList result;
   const auto command = std::ranges::find(manifest_.commands, commandId, &protocol::ManifestCommand::id);

@@ -395,7 +395,8 @@ void TestCInterface::everyMessageOfTheEngineMatchesTheSchema() {
           {u"protocol_versions"_s, QJsonArray{1}},
           {u"shell"_s,
            QJsonObject{{u"name"_s, u"tst_cinterface"_s}, {u"version"_s, u"0"_s}, {u"platform"_s, u"linux"_s}, {u"runtime"_s, u"native"_s}}},
-          {u"capabilities"_s, QJsonObject{{u"clipboard_formats"_s, QJsonArray{}}, {u"ime"_s, true}, {u"accessibility"_s, true}}},
+          {u"capabilities"_s,
+           QJsonObject{{u"clipboard_formats"_s, QJsonArray{u"text/plain"_s}}, {u"ime"_s, true}, {u"accessibility"_s, true}}},
           {u"locale"_s, u"en"_s},
           {u"theme"_s, u"light"_s}})));
   const auto blob = static_cast<qint64>(bayan_blob_put(engine.get(), nullptr, 0));
@@ -439,6 +440,30 @@ void TestCInterface::everyMessageOfTheEngineMatchesTheSchema() {
                                                                    {u"modifiers"_s, noModifiers},
                                                                    {u"pointer_type"_s, u"mouse"_s}})));
   QVERIFY(waitedFor(engine.request(u"ui.manifest"_s, QJsonObject{{u"locale"_s, u"en"_s}})));
+
+  // Replacing, selecting, hit-testing, pasting and copying (engine protocol §14.4, §14.5), in the mock document's editable line, node 5;
+  // the stub answers input.paste and clipboard.copy and refuses the rest with unsupported_message. The blobs that a copy's reply holds
+  // belong to the test, which releases them.
+  const auto position = [](int offset) { return QJsonObject{{u"node"_s, 5}, {u"offset"_s, offset}}; };
+  QVERIFY(waitedFor(engine.request(
+      u"input.text"_s,
+      QJsonObject{{u"doc_id"_s, 1}, {u"text"_s, u"xy"_s}, {u"replace"_s, QJsonObject{{u"node"_s, 5}, {u"start"_s, 0}, {u"end"_s, 0}}}})));
+  QVERIFY(
+      waitedFor(engine.request(u"input.select"_s, QJsonObject{{u"doc_id"_s, 1}, {u"anchor"_s, position(0)}, {u"focus"_s, position(1)}})));
+  QVERIFY(waitedFor(engine.request(u"query.hit"_s, QJsonObject{{u"doc_id"_s, 1}, {u"x"_s, 150}, {u"y"_s, 140}})));
+  const QByteArray pastedText = "pasted"_ba;
+  const auto pasted = static_cast<qint64>(bayan_blob_put(engine.get(), bytesOf(pastedText), static_cast<std::size_t>(pastedText.size())));
+  QVERIFY(waitedFor(engine.request(
+      u"input.paste"_s,
+      QJsonObject{{u"doc_id"_s, 1}, {u"items"_s, QJsonArray{QJsonObject{{u"mime"_s, u"text/plain"_s}, {u"blob"_s, pasted}}}}})));
+  QCOMPARE(bayan_blob_release(engine.get(), static_cast<BayanBlobId>(pasted)), BAYAN_STATUS_OK);
+  QVERIFY(
+      waitedFor(engine.request(u"input.select"_s, QJsonObject{{u"doc_id"_s, 1}, {u"anchor"_s, position(0)}, {u"focus"_s, position(2)}})));
+  const QJsonObject copied = engine.waitForReply(engine.request(u"clipboard.copy"_s, QJsonObject{{u"doc_id"_s, 1}, {u"cut"_s, true}}));
+  QVERIFY(!copied.isEmpty());
+  for (const auto &item : copied.value(u"payload"_s).toObject().value(u"items"_s).toArray()) {
+    QCOMPARE(bayan_blob_release(engine.get(), static_cast<BayanBlobId>(item.toObject().value(u"blob"_s).toInteger(0))), BAYAN_STATUS_OK);
+  }
 
   // A tile through the message, a recording and its replay; the blobs the engine creates belong to the test, which releases them.
   QJsonObject tile = tileRequest();
@@ -491,12 +516,29 @@ void TestCInterface::everyMessageOfTheEngineMatchesTheSchema() {
                 {u"engine_version"_s, u"<b>9.9.9</b>"_s},
                 {u"allow_panic"_s, true},
                 {u"restarts"_s, QJsonArray{QJsonObject{{u"number"_s, 7}, {u"limit"_s, 3}}}},
+                {u"clipboard_formats"_s, QJsonArray{u"text/plain"_s, u"text/html"_s}},
+                {u"clipboard_copy"_s, QJsonArray{QJsonObject{{u"mime"_s, u"text/html"_s}, {u"text"_s, u"<p>x</p>"_s}}}},
             },
         },
     }));
     RawEngine &stub = *switched.back();
     QVERIFY(stub.get() != nullptr);
     QVERIFY(waitedFor(stub.request(u"hello"_s, helloPayload())));
+    // A reply to clipboard.copy that holds items, from an engine of the switch whose test page opens; the test releases the blob.
+    switched.push_back(std::make_unique<RawEngine>(QJsonObject{
+        {u"test"_s, QJsonObject{{u"clipboard_copy"_s, QJsonArray{QJsonObject{{u"mime"_s, u"text/plain"_s}, {u"text"_s, u"copied"_s}}}}}},
+    }));
+    RawEngine &copying = *switched.back();
+    QVERIFY(copying.get() != nullptr);
+    QVERIFY(!copying.waitForReply(copying.request(u"hello"_s, helloPayload())).isEmpty());
+    const auto copyingBlob = static_cast<qint64>(bayan_blob_put(copying.get(), nullptr, 0));
+    QVERIFY(!copying.waitForReply(copying.request(u"doc.open"_s, QJsonObject{{u"blob"_s, copyingBlob}})).isEmpty());
+    QCOMPARE(bayan_blob_release(copying.get(), static_cast<BayanBlobId>(copyingBlob)), BAYAN_STATUS_OK);
+    const QJsonObject items = copying.waitForReply(copying.request(u"clipboard.copy"_s, QJsonObject{{u"doc_id"_s, 1}}));
+    const QJsonArray copiedItems = items.value(u"payload"_s).toObject().value(u"items"_s).toArray();
+    QVERIFY2(copiedItems.size() == 1, QJsonDocument(items).toJson(QJsonDocument::Compact).constData());
+    QCOMPARE(bayan_blob_release(copying.get(), static_cast<BayanBlobId>(copiedItems.at(0).toObject().value(u"blob"_s).toInteger(0))),
+             BAYAN_STATUS_OK);
     const auto stubBlob = static_cast<qint64>(bayan_blob_put(stub.get(), nullptr, 0));
     QVERIFY(!stub.waitForReply(stub.request(u"doc.open"_s, QJsonObject{{u"blob"_s, stubBlob}})).isEmpty());
     QVERIFY(waitedFor(stub.request(u"diag.panic"_s)));
@@ -507,6 +549,10 @@ void TestCInterface::everyMessageOfTheEngineMatchesTheSchema() {
              QJsonObject{{u"restarts"_s, QJsonArray{QJsonObject{}}}},
              QJsonObject{{u"hello"_s, u"sometimes"_s}},
              QJsonObject{{u"query_a11y"_s, true}},
+             QJsonObject{{u"clipboard_formats"_s, QJsonArray{1}}},
+             QJsonObject{{u"clipboard_formats"_s, u"text/plain"_s}},
+             QJsonObject{{u"clipboard_copy"_s, u"sometimes"_s}},
+             QJsonObject{{u"clipboard_copy"_s, QJsonArray{QJsonObject{{u"mime"_s, u"text/plain"_s}}}}},
          }) {
       QVERIFY(RawEngine(QJsonObject{{u"test"_s, test}}).get() == nullptr);
     }
@@ -546,6 +592,8 @@ void TestCInterface::everyMessageOfTheEngineMatchesTheSchema() {
       u"render.invalidate"_s,
       u"view.layout.progress"_s,
       u"overlay.update"_s,
+      u"input.paste"_s,
+      u"clipboard.copy"_s,
       u"error unsupported_protocol_version"_s,
       u"error handshake_required"_s,
       u"error not_found"_s,
@@ -569,6 +617,8 @@ void TestCInterface::everyMessageOfTheEngineMatchesTheSchema() {
         u"input.key"_s,
         u"input.composition"_s,
         u"input.pointer"_s,
+        u"input.select"_s,
+        u"query.hit"_s,
         u"render.tile"_s,
         u"diag.record.start"_s,
         u"diag.record.stop"_s,

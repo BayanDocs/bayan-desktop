@@ -13,11 +13,15 @@
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QStringList>
+#include <QtGui/QClipboard>
+#include <QtGui/QGuiApplication>
 #include <QtTest/QSignalSpy>
 #include <QtTest/QTest>
 
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <optional>
 
 using namespace Qt::StringLiterals;
 
@@ -363,6 +367,11 @@ private slots:
   void aFailureBeforeTheDocumentWasEverOpenOffersToOpenIt();
   void aDocumentThatMakesTheEngineFailWheneverItOpensIsReopenedThreeTimes();
   void leftoversOfTheFailedSessionAreIgnored();
+  void helloAndWelcomeNameTheClipboardFormats();
+  void theSelectionComesWithTheTree();
+  void aRefusedHitTestEndsNothing();
+  void copyRepliesAreCheckedAndTheirBlobsReleased();
+  void pastedBytesAreReleasedOnceTheEngineAnswered();
 };
 
 void TestDocumentSession::opensTheDocumentAndReleasesTheBlob() {
@@ -1305,6 +1314,167 @@ void TestDocumentSession::leftoversOfTheFailedSessionAreIgnored() {
   QCOMPARE(session.pageCount(), 0);
   session.reopen();
   QTRY_COMPARE(session.status(), Status::Ready);
+}
+
+void TestDocumentSession::helloAndWelcomeNameTheClipboardFormats() {
+  // hello names the formats that the shell exchanges with the platform's clipboard as raw bytes, text/plain, and the session keeps the
+  // engine's from welcome (engine protocol §14.5).
+  const auto engine = bayan::Engine::create();
+  QVERIFY(engine);
+  const SentLog sent(*engine);
+  bayan::DocumentSession session(*engine);
+  session.start();
+  QTRY_COMPARE(session.status(), Status::Ready);
+  const QJsonObject capabilities = sent.ofType(u"hello"_s).first().value(u"payload"_s).toObject().value(u"capabilities"_s).toObject();
+  QCOMPARE(capabilities.value(u"clipboard_formats"_s).toArray(), QJsonArray{u"text/plain"_s});
+  QCOMPARE(session.engineClipboardFormats(), QStringList{u"text/plain"_s});
+  // The commands that the shell carries out itself, for the ribbon: those with a shell_action that it knows, with the engine's labels.
+  QStringList commands;
+  for (const QVariant &command : session.shellCommands()) {
+    commands.append(command.toMap().value(u"id"_s).toString());
+  }
+  QCOMPARE(commands, (QStringList{u"edit.cut"_s, u"edit.copy"_s, u"edit.paste"_s}));
+  QVERIFY(!session.carryOut(u"format.bold.toggle"_s));
+  QVERIFY(!session.carryOut(u"no.such.command"_s));
+  if (!isStub()) {
+    return;
+  }
+  const auto other = stubWith(u"clipboard_formats"_s, QString());
+  QVERIFY(!other); // A string is not a list of formats: the stub refuses the switch.
+  const auto listing = bayan::Engine::create(QJsonObject{{u"test"_s, QJsonObject{{u"clipboard_formats"_s, QJsonArray{u"text/html"_s}}}}});
+  QVERIFY(listing);
+  bayan::DocumentSession withHtml(*listing);
+  withHtml.start();
+  QTRY_COMPARE(withHtml.status(), Status::Ready);
+  QCOMPARE(withHtml.engineClipboardFormats(), QStringList{u"text/html"_s});
+}
+
+void TestDocumentSession::theSelectionComesWithTheTree() {
+  // The selection of query.a11y's reply and of a11y.update (engine protocol §14.7 item 2) is kept with the tree; a reply without one, as
+  // from an engine of v1 before CORE-014, selects nothing; a malformed one breaks the protocol.
+  if (!isStub()) {
+    QSKIP("Needs the stub's query_a11y test switch, so that the test answers query.a11y itself.");
+  }
+  const auto open = std::make_unique<PartialTree>();
+  open->engine = stubWith(u"query_a11y"_s, u"ignore"_s);
+  QVERIFY(open->engine);
+  open->sent = std::make_unique<SentLog>(*open->engine);
+  open->session = std::make_unique<bayan::DocumentSession>(*open->engine);
+  bayan::DocumentSession &session = *open->session;
+  session.start();
+  QTRY_VERIFY(session.status() == Status::Ready && open->sent->lastIdOf(u"query.a11y"_s) > 0);
+  QJsonObject line{{u"id"_s, 2}, {u"role"_s, u"paragraph"_s}, {u"text"_s, u"hello"_s}, {u"editable"_s, true}};
+  const QJsonObject root{{u"id"_s, 1}, {u"role"_s, u"document"_s}, {u"children"_s, QJsonArray{line}}};
+  const auto position = [](int offset) { return QJsonObject{{u"node"_s, 2}, {u"offset"_s, offset}}; };
+  const QJsonObject answer{
+      {u"doc_id"_s, 1},
+      {u"root"_s, root},
+      {u"caret"_s, position(1)},
+      {u"selection"_s, QJsonArray{QJsonObject{{u"anchor"_s, position(4)}, {u"focus"_s, position(1)}}}},
+  };
+  QVERIFY(deliver(*open->engine, replyTo(open->sent->lastIdOf(u"query.a11y"_s), answer), u"query.a11y"_s));
+  using bayan::protocol::TextSelection;
+  QTRY_COMPARE(session.accessibilitySelection(),
+               (std::vector<TextSelection>{{.anchor = {.node = 2, .offset = 4}, .focus = {.node = 2, .offset = 1}}}));
+  // An update that leaves the selection out selects nothing.
+  const QJsonObject update{
+      {u"doc_id"_s, 1},
+      {u"changes"_s, QJsonArray{QJsonObject{{u"kind"_s, u"replace"_s}, {u"node"_s, line}}}},
+      {u"caret"_s, position(5)},
+  };
+  QVERIFY(emitEvent(*open->engine, u"a11y.update"_s, update));
+  QVERIFY(session.accessibilitySelection().empty());
+  QCOMPARE(session.accessibilityCaret(), (std::optional<bayan::protocol::AccessibleCaret>({.node = 2, .offset = 5})));
+  // A selection whose offset is no number breaks the protocol.
+  QJsonObject broken = update;
+  broken.insert(u"selection"_s,
+                QJsonArray{QJsonObject{{u"anchor"_s, position(1)}, {u"focus"_s, QJsonObject{{u"node"_s, 2}, {u"offset"_s, u"x"_s}}}}});
+  QVERIFY(deliverMalformed(*open->engine, compact(engineEvent(u"a11y.update"_s, broken)), u"/payload/selection/0/focus/offset"_s,
+                           u"the offset is no number"_s));
+  QTRY_COMPARE(session.status(), Status::Failed);
+}
+
+void TestDocumentSession::aRefusedHitTestEndsNothing() {
+  // query.hit's answer arrives through hitAnswered; a refusal (the stub has no text to hit) gives none and ends nothing (engine protocol
+  // §14.1 item 4). The real engine's answers are compared with offsetAtPoint in app.canvas.
+  const auto open = openSession();
+  QVERIFY(open);
+  bayan::DocumentSession &session = *open->session;
+  std::map<qint64, std::optional<bayan::protocol::Hit>> answers;
+  connect(&session, &bayan::DocumentSession::hitAnswered, &session,
+          [&answers](qint64 request, const std::optional<bayan::protocol::Hit> &hit) { answers.emplace(request, hit); });
+  const qint64 request = session.queryHit(QPointF(10, 10));
+  QVERIFY(request > 0);
+  QTRY_VERIFY(answers.contains(request));
+  if (isStub()) {
+    QCOMPARE(answers.at(request), std::nullopt);
+  }
+  QCOMPARE(session.status(), Status::Ready);
+}
+
+void TestDocumentSession::copyRepliesAreCheckedAndTheirBlobsReleased() {
+  // A reply to clipboard.copy hands the shell blobs, which it releases, also those of formats it does not write; one that names a blob the
+  // engine does not hold breaks the protocol, and the platform's clipboard keeps what it held (engine protocol §14.5). unit.protocol tests
+  // that the session's parser refuses malformed replies.
+  if (!isStub()) {
+    QSKIP("Needs the stub's clipboard_copy test switch, so that the test answers clipboard.copy itself.");
+  }
+  const QJsonObject config{{u"test"_s, QJsonObject{{u"clipboard_copy"_s, u"ignore"_s}}}};
+  QGuiApplication::clipboard()->setText(u"kept"_s);
+  {
+    // Formats that the shell does not write: nothing is written, every blob is released.
+    const auto open = openSession(config);
+    QVERIFY(open);
+    const SentLog sent(*open->engine);
+    open->session->copy();
+    QTRY_VERIFY(sent.lastIdOf(u"clipboard.copy"_s) > 0);
+    const bayan::BlobId html = open->engine->putBlob("<p>x</p>"_ba);
+    const bayan::BlobId png = open->engine->putBlob("\x89PNG"_ba);
+    const QJsonArray list{
+        QJsonObject{{u"mime"_s, u"text/html"_s}, {u"blob"_s, static_cast<qint64>(html)}},
+        QJsonObject{{u"mime"_s, u"image/png"_s}, {u"blob"_s, static_cast<qint64>(png)}},
+    };
+    const QJsonObject items{{u"items"_s, list}};
+    QVERIFY(deliver(*open->engine, replyTo(sent.lastIdOf(u"clipboard.copy"_s), items), u"clipboard.copy"_s));
+    QTRY_VERIFY(!open->engine->blob(html) && !open->engine->blob(png));
+    QCOMPARE(QGuiApplication::clipboard()->text(), u"kept"_s);
+    QCOMPARE(open->session->status(), Status::Ready);
+  }
+  {
+    // A blob that the engine does not hold.
+    const auto open = openSession(config);
+    QVERIFY(open);
+    const SentLog sent(*open->engine);
+    open->session->cut();
+    QTRY_VERIFY(sent.lastIdOf(u"clipboard.copy"_s) > 0);
+    QCOMPARE(sent.ofType(u"clipboard.copy"_s).first().value(u"payload"_s).toObject().value(u"cut"_s), QJsonValue(true));
+    const QJsonObject items{{u"items"_s, QJsonArray{QJsonObject{{u"mime"_s, u"text/plain"_s}, {u"blob"_s, 9999}}}}};
+    QVERIFY(deliver(*open->engine, replyTo(sent.lastIdOf(u"clipboard.copy"_s), items), u"clipboard.copy"_s));
+    QTRY_COMPARE(open->session->status(), Status::Failed);
+    QCOMPARE(QGuiApplication::clipboard()->text(), u"kept"_s);
+  }
+}
+
+void TestDocumentSession::pastedBytesAreReleasedOnceTheEngineAnswered() {
+  // The clipboard's bytes go to the engine as blobs, which the session releases once the engine has answered input.paste (engine protocol
+  // §14.5); the clipboard is read only when the user pastes.
+  const auto open = openSession();
+  QVERIFY(open);
+  QList<bayan::BlobId> pasted;
+  open->engine->setSentObserverForTesting([&pasted](const QJsonObject &envelope) {
+    if (envelope.value(u"type"_s) == u"input.paste"_s) {
+      for (const auto &item : envelope.value(u"payload"_s).toObject().value(u"items"_s).toArray()) {
+        pasted.append(static_cast<bayan::BlobId>(item.toObject().value(u"blob"_s).toInteger(0)));
+      }
+    }
+  });
+  QGuiApplication::clipboard()->setText(u"pasted ✓"_s);
+  open->session->paste();
+  QCOMPARE(pasted.size(), 1);
+  QVERIFY(pasted.first() != 0);
+  QTRY_VERIFY(!open->engine->blob(pasted.first()).has_value());
+  QCOMPARE(open->session->status(), Status::Ready);
+  open->engine->setSentObserverForTesting({});
 }
 
 QTEST_MAIN(TestDocumentSession)

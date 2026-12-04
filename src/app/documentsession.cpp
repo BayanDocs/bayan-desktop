@@ -1,9 +1,14 @@
 #include "documentsession.h"
 
+#include "clipboard.h"
+
 #include <QtCore/QCoreApplication>
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonValue>
 #include <QtCore/QLocale>
+#include <QtCore/QMimeData>
+#include <QtCore/QVariantMap>
+#include <QtGui/QClipboard>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QStyleHints>
 
@@ -87,7 +92,10 @@ DocumentSession::DocumentSession(Engine &engine, QObject *parent) : QObject(pare
   connect(&engine_, &Engine::protocolError, this, &DocumentSession::fail);
 }
 
-DocumentSession::~DocumentSession() { releaseDocumentBlob(); }
+DocumentSession::~DocumentSession() {
+  releaseDocumentBlob();
+  releasePasteBlobs();
+}
 
 void DocumentSession::start() {
   openWhenWelcomed_ = true;
@@ -111,8 +119,13 @@ void DocumentSession::startSession() {
       {u"platform"_s, platformName(operatingSystem())},
       {u"runtime"_s, u"native"_s},
   };
-  // The canvas forwards input-method composition and bridges the accessibility tree to the platform (DESK-002); no clipboard yet.
-  const QJsonObject capabilities{{u"clipboard_formats"_s, QJsonArray{}}, {u"ime"_s, true}, {u"accessibility"_s, true}};
+  // The canvas forwards input-method composition and bridges the accessibility tree to the platform (DESK-002), and the session exchanges
+  // these formats with the platform's clipboard as raw bytes (engine protocol §14.5).
+  const QJsonObject capabilities{
+      {u"clipboard_formats"_s, QJsonArray::fromStringList(clipboard::shellFormats())},
+      {u"ime"_s, true},
+      {u"accessibility"_s, true},
+  };
   welcomed_ = false;
   helloRequest_ = request(u"hello"_s, QJsonObject{
                                           {u"protocol_versions"_s, QJsonArray{Engine::kProtocolVersion}},
@@ -175,10 +188,24 @@ void DocumentSession::onReply(qint64 requestId, bool ok, const QJsonObject &payl
       // An engine without an accessibility tree (the stub engine answers unsupported_message): the canvas has no text to expose.
       accessibilityTree_.reset();
       accessibilityCaret_.reset();
+      accessibilitySelection_.clear();
       emit accessibilityChanged({});
     }
   } else if (accessibilityParts_.contains(requestId)) {
     addAccessibilityPart(requestId, ok, payload);
+  } else if (hitRequests_.erase(requestId) > 0) {
+    onHitReply(requestId, ok, payload);
+  } else if (copyRequests_.erase(requestId) > 0) {
+    onCopyReply(ok, payload, error);
+  } else if (const auto paste = pasteBlobs_.find(requestId); paste != pasteBlobs_.end()) {
+    // The engine has read the clipboard's bytes: their blobs go.
+    for (const BlobId blob : paste->second) {
+      engine_.releaseBlob(blob);
+    }
+    pasteBlobs_.erase(paste);
+    if (!ok) {
+      emit inputRefused(error.value(u"code"_s).toString());
+    }
   } else if (!ok) {
     emit inputRefused(error.value(u"code"_s).toString());
   }
@@ -208,6 +235,7 @@ void DocumentSession::onHelloReply(bool ok, const QJsonObject &payload, const QJ
   welcomed_ = true;
   engineVersion_ = welcome->engineVersion;
   features_ = welcome->features;
+  clipboardFormats_ = welcome->clipboardFormats;
   emit statusChanged();
   // The key data that decide which presses reach the engine (§14.3); the engine resolves them for the platform and runtime of hello.
   manifestRequest_ = request(u"ui.manifest"_s, QJsonObject{{u"locale"_s, QLocale().bcp47Name()}});
@@ -406,12 +434,14 @@ void DocumentSession::setAccessibilityTree(const QJsonObject &payload) {
   // A tree beyond the protocol's limits, or one the session cannot read, breaks the protocol (engine protocol §14.7 item 1).
   auto tree = protocol::parseAccessibleTree(payload.value(u"root"_s), pageCount());
   const auto caret = protocol::parseAccessibleCaret(payload.value(u"caret"_s));
-  if (documentIdOf(payload) != documentId_ || !tree || !caret) {
+  auto selection = protocol::parseSelection(payload.value(u"selection"_s));
+  if (documentIdOf(payload) != documentId_ || !tree || !caret || !selection) {
     fail();
     return;
   }
   accessibilityTree_ = std::move(*tree);
   accessibilityCaret_ = *caret;
+  accessibilitySelection_ = std::move(*selection);
   accessibilityParts_.clear();
   refusedParts_.clear();
   emit accessibilityChanged({});
@@ -436,9 +466,10 @@ void DocumentSession::addAccessibilityPart(qint64 requestId, bool ok, const QJso
   protocol::AccessibleTree &tree = *accessibilityTree_;
   auto part = protocol::parseAccessibleTree(payload.value(u"root"_s), pageCount(), tree.levelOf(asked.node));
   const auto caret = protocol::parseAccessibleCaret(payload.value(u"caret"_s));
+  auto selection = protocol::parseSelection(payload.value(u"selection"_s));
   // The answer holds the child at the range's start whenever the node has one (engine protocol §14.7 item 1); one that does not would
   // leave the same range missing, and the session would ask for it for ever.
-  if (documentIdOf(payload) != documentId_ || !part || !caret || part->root().id != asked.node ||
+  if (documentIdOf(payload) != documentId_ || !part || !caret || !selection || part->root().id != asked.node ||
       !protocol::holdsChildFrom(part->root(), asked.start)) {
     fail();
     return;
@@ -450,6 +481,7 @@ void DocumentSession::addAccessibilityPart(qint64 requestId, bool ok, const QJso
     return;
   }
   accessibilityCaret_ = *caret;
+  accessibilitySelection_ = std::move(*selection);
   emit accessibilityChanged({asked.node});
   loadAccessibilityParts();
 }
@@ -486,6 +518,7 @@ void DocumentSession::loadAccessibilityParts() {
 void DocumentSession::reloadAccessibilityTree() {
   accessibilityTree_.reset();
   accessibilityCaret_.reset();
+  accessibilitySelection_.clear();
   accessibilityParts_.clear();
   refusedParts_.clear();
   accessibilityRequest_ = request(u"query.a11y"_s, QJsonObject{{u"doc_id"_s, documentId_}});
@@ -501,7 +534,8 @@ void DocumentSession::applyAccessibilityUpdate(const QJsonObject &payload) {
   // item 5): a change is an object with a kind, and a node that is an object with an identifier in the protocol's range.
   const QJsonValue changes = payload.value(u"changes"_s);
   const auto caret = protocol::parseAccessibleCaret(payload.value(u"caret"_s));
-  if (!changes.isArray() || !caret) {
+  auto selection = protocol::parseSelection(payload.value(u"selection"_s));
+  if (!changes.isArray() || !caret || !selection) {
     fail();
     return;
   }
@@ -558,6 +592,7 @@ void DocumentSession::applyAccessibilityUpdate(const QJsonObject &payload) {
     changed.append(subtree->root().id);
   }
   accessibilityCaret_ = *caret;
+  accessibilitySelection_ = std::move(*selection);
   emit accessibilityChanged(changed);
   loadAccessibilityParts();
 }
@@ -572,7 +607,9 @@ qint64 DocumentSession::sendForDocument(const QString &type, QJsonObject payload
 
 qint64 DocumentSession::sendKey(const protocol::KeyInput &key) { return sendForDocument(u"input.key"_s, protocol::keyPayload(key)); }
 
-qint64 DocumentSession::sendText(const QString &text) { return sendForDocument(u"input.text"_s, QJsonObject{{u"text"_s, text}}); }
+qint64 DocumentSession::sendText(const QString &text, const std::optional<protocol::TextReplace> &replace) {
+  return sendForDocument(u"input.text"_s, protocol::textPayload(text, replace));
+}
 
 qint64 DocumentSession::sendComposition(protocol::CompositionPhase phase, const QString &text, int selectionStart, int selectionEnd) {
   return sendForDocument(u"input.composition"_s, protocol::compositionPayload(phase, text, selectionStart, selectionEnd));
@@ -580,6 +617,167 @@ qint64 DocumentSession::sendComposition(protocol::CompositionPhase phase, const 
 
 qint64 DocumentSession::sendPointer(const protocol::PointerInput &pointer) {
   return sendForDocument(u"input.pointer"_s, protocol::pointerPayload(pointer));
+}
+
+qint64 DocumentSession::sendSelection(const protocol::TextPosition &anchor, const protocol::TextPosition &focus) {
+  return sendForDocument(u"input.select"_s, protocol::selectPayload(anchor, focus));
+}
+
+qint64 DocumentSession::queryHit(QPointF viewPoint) {
+  const qint64 id = sendForDocument(u"query.hit"_s, protocol::hitPayload(viewPoint));
+  if (id > 0) {
+    hitRequests_.insert(id);
+  }
+  return id;
+}
+
+void DocumentSession::onHitReply(qint64 requestId, bool ok, const QJsonObject &payload) {
+  if (!ok) {
+    // A refused query ends nothing (engine protocol §14.1 item 4).
+    emit hitAnswered(requestId, std::nullopt);
+    return;
+  }
+  const auto hit = protocol::parseHitReply(payload);
+  if (!hit) {
+    fail();
+    return;
+  }
+  emit hitAnswered(requestId, *hit);
+}
+
+QVariantList DocumentSession::shellCommands() const {
+  QVariantList commands;
+  for (const protocol::ManifestCommand &command : keyBindings_.manifest().commands) {
+    if (command.shellAction && KeyBindings::knowsShellAction(*command.shellAction)) {
+      commands.append(QVariantMap{
+          {u"id"_s, command.id},
+          {u"label"_s, command.label},
+          {u"shortcuts"_s, keyBindings_.labels(command.id).join(u", "_s)},
+      });
+    }
+  }
+  return commands;
+}
+
+bool DocumentSession::carryOutShellAction(const QString &action) {
+  if (action == u"copy"_s) {
+    copy();
+  } else if (action == u"cut"_s) {
+    cut();
+  } else if (action == u"paste"_s) {
+    paste();
+  } else {
+    return false;
+  }
+  return true;
+}
+
+bool DocumentSession::carryOut(const QString &commandId) {
+  const std::vector<protocol::ManifestCommand> &commands = keyBindings_.manifest().commands;
+  const auto command = std::ranges::find(commands, commandId, &protocol::ManifestCommand::id);
+  return command != commands.end() && command->shellAction && carryOutShellAction(*command->shellAction);
+}
+
+void DocumentSession::copy() { copyToClipboard(false); }
+
+void DocumentSession::cut() { copyToClipboard(true); }
+
+void DocumentSession::copyToClipboard(bool cut) {
+  // Without a format that the shell can write, a cut would delete the selection without putting it on the clipboard.
+  if (clipboard::exchangedFormats(clipboardFormats_).isEmpty()) {
+    return;
+  }
+  const qint64 id = sendForDocument(u"clipboard.copy"_s, QJsonObject{{u"cut"_s, cut}});
+  if (id > 0) {
+    copyRequests_.insert(id);
+  }
+}
+
+void DocumentSession::onCopyReply(bool ok, const QJsonObject &payload, const QJsonObject &error) {
+  if (!ok) {
+    emit inputRefused(error.value(u"code"_s).toString());
+    return;
+  }
+  const auto items = protocol::parseClipboardItems(payload);
+  if (!items) {
+    fail();
+    return;
+  }
+  // Every blob of the reply is the shell's to release. Only the first item of each format that both sides list is read; the bytes go to the
+  // platform's clipboard unchanged (§14.5).
+  const QStringList formats = clipboard::exchangedFormats(clipboardFormats_);
+  std::vector<clipboard::Item> contents;
+  bool missing = false;
+  for (const protocol::ClipboardItem &item : *items) {
+    if (item.blob == 0) {
+      continue;
+    }
+    const bool wanted = formats.contains(item.mime) &&
+                        std::ranges::none_of(contents, [&item](const clipboard::Item &read) { return read.mime == item.mime; });
+    if (wanted) {
+      std::optional<QByteArray> bytes = engine_.blob(item.blob);
+      if (bytes) {
+        contents.push_back(clipboard::Item{.mime = item.mime, .bytes = std::move(*bytes)});
+      } else {
+        missing = true;
+      }
+    }
+    engine_.releaseBlob(item.blob);
+  }
+  if (missing) {
+    // The engine named bytes it does not hold.
+    fail();
+    return;
+  }
+  // Nothing selected, nothing written: the clipboard keeps what it holds.
+  QClipboard *platform = QGuiApplication::clipboard();
+  if (auto data = clipboard::mimeData(contents, formats); data != nullptr && platform != nullptr) {
+    platform->setMimeData(data.release(), QClipboard::Clipboard);
+  }
+}
+
+void DocumentSession::paste() {
+  if (status_ == Status::Failed || documentId_ <= 0) {
+    return;
+  }
+  // The clipboard is read here only, for the user's own paste, and only for the formats that both sides list: with none, not at all.
+  const QStringList formats = clipboard::exchangedFormats(clipboardFormats_);
+  const QClipboard *platform = QGuiApplication::clipboard();
+  const QMimeData *data = formats.isEmpty() || platform == nullptr ? nullptr : platform->mimeData(QClipboard::Clipboard);
+  if (data == nullptr) {
+    return;
+  }
+  const std::vector<clipboard::Item> items = clipboard::read(*data, formats);
+  if (items.empty()) {
+    return;
+  }
+  QJsonArray list;
+  std::vector<BlobId> blobs;
+  for (const clipboard::Item &item : items) {
+    // Bytes the engine cannot store become blob 0, which the engine answers with limit_exceeded (engine protocol §3.1).
+    const BlobId blob = engine_.putBlob(item.bytes);
+    if (blob != 0) {
+      blobs.push_back(blob);
+    }
+    list.append(QJsonObject{{u"mime"_s, item.mime}, {u"blob"_s, static_cast<qint64>(blob)}});
+  }
+  const qint64 id = sendForDocument(u"input.paste"_s, QJsonObject{{u"items"_s, list}});
+  if (id == 0) {
+    for (const BlobId blob : blobs) {
+      engine_.releaseBlob(blob);
+    }
+    return;
+  }
+  pasteBlobs_.emplace(id, std::move(blobs));
+}
+
+void DocumentSession::releasePasteBlobs() {
+  for (const auto &[request, blobs] : pasteBlobs_) {
+    for (const BlobId blob : blobs) {
+      engine_.releaseBlob(blob);
+    }
+  }
+  pasteBlobs_.clear();
 }
 
 void DocumentSession::recover(const SessionTracker::Restart &restart) {
@@ -625,6 +823,9 @@ void DocumentSession::forgetSession(bool closesDocument) {
   accessibilityParts_.clear();
   refusedParts_.clear();
   viewRequests_.clear();
+  hitRequests_.clear();
+  copyRequests_.clear();
+  releasePasteBlobs();
   // The next document gets its own view.set.
   sentView_.reset();
   // Only now that the document is forgotten, so that nothing more can be sent for it: the interface then moves keyboard focus off the
@@ -641,9 +842,10 @@ void DocumentSession::forgetSession(bool closesDocument) {
     overlay_ = {};
     emit overlayChanged();
   }
-  if (accessibilityTree_ || accessibilityCaret_) {
+  if (accessibilityTree_ || accessibilityCaret_ || !accessibilitySelection_.empty()) {
     accessibilityTree_.reset();
     accessibilityCaret_.reset();
+    accessibilitySelection_.clear();
     emit accessibilityChanged({});
   }
 }

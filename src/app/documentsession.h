@@ -15,7 +15,14 @@
 // - Revisions (§14.6): the regions of render.invalidate come with the document's render revision after the change, which the canvas
 //   compares with each tile's own; nothing depends on the order of tiles and events.
 // - The accessibility tree (§14.7 item 1): one beyond the protocol's limits breaks the protocol; a node given with only a part of its
-//   children has the rest loaded at once with query.a11y and children ranges, so that screen readers get the whole document.
+//   children has the rest loaded at once with query.a11y and children ranges, so that screen readers get the whole document. Its nodes'
+//   languages, directions and lines and its selection (§14.7 item 2) are kept with it.
+// - Text input and hit-testing (§14.4): input.text can replace a range of a node's text, input.select sets the selection, and query.hit
+//   asks which text position lies at a point; positions are accessibility nodes with UTF-16 offsets into their text.
+// - The clipboard (§14.5): hello lists the formats that the shell exchanges with the platform's clipboard as raw bytes (clipboard.h), and
+//   welcome those of the engine. On the user's own copy, cut or paste, from the clipboard's keys or a command with shell_action, the
+//   session sends clipboard.copy and writes the items of its reply to the platform's clipboard, or reads the platform's clipboard and sends
+//   its bytes as input.paste, for the formats that both list only. The clipboard is never read at any other time (threat T18).
 //
 // It also recovers from engine failures as engine protocol §12.1 and §14.2 say, the policy both shells follow. Every message from the
 // engine goes through SessionTracker first, which ignores what is left of earlier sessions. After an engine.error whose recoverable is
@@ -43,9 +50,11 @@
 
 #include <QtCore/QJsonObject>
 #include <QtCore/QObject>
+#include <QtCore/QPointF>
 #include <QtCore/QRectF>
 #include <QtCore/QString>
 #include <QtCore/QStringList>
+#include <QtCore/QVariantList>
 #include <QtQml/qqmlregistration.h>
 
 #include <map>
@@ -69,6 +78,7 @@ class DocumentSession final : public QObject {
   Q_PROPERTY(int pageCount READ pageCount NOTIFY pagesChanged FINAL)
   Q_PROPERTY(QString message READ message NOTIFY messageChanged FINAL)
   Q_PROPERTY(Offer offer READ offer NOTIFY offerChanged FINAL)
+  Q_PROPERTY(QVariantList shellCommands READ shellCommands NOTIFY keyBindingsChanged FINAL)
 
 public:
   // quint8 rather than std::uint8_t: Qt's QML tooling knows Qt's integer types.
@@ -137,6 +147,13 @@ public:
   [[nodiscard]] const KeyBindings &keyBindings() const { return keyBindings_; }
   // The labels of a command's shortcuts as the engine formats them for the platform, for wherever the interface shows them (§14.3).
   Q_INVOKABLE [[nodiscard]] QStringList shortcutLabels(const QString &commandId) const { return keyBindings_.labels(commandId); }
+  // The UI manifest's commands that the shell carries out itself (copy, cut and paste in v1, §14.3), for the ribbon: for each, its id, its
+  // label as the engine gives it, and its shortcuts' labels joined with commas. Commands whose shell_action the shell does not know are
+  // left out.
+  [[nodiscard]] QVariantList shellCommands() const;
+  // The clipboard formats that the engine reads and writes, from welcome (§14.5): none until the welcome, or from an engine that names
+  // none.
+  [[nodiscard]] const QStringList &engineClipboardFormats() const { return clipboardFormats_; }
   [[nodiscard]] int pageCount() const { return static_cast<int>(pages_.size()); }
   [[nodiscard]] const std::vector<protocol::Page> &pages() const { return pages_; }
   [[nodiscard]] const protocol::Overlay &overlay() const { return overlay_; }
@@ -144,6 +161,8 @@ public:
   // being loaded hold only some of them meanwhile.
   [[nodiscard]] const std::optional<protocol::AccessibleTree> &accessibilityTree() const { return accessibilityTree_; }
   [[nodiscard]] std::optional<protocol::AccessibleCaret> accessibilityCaret() const { return accessibilityCaret_; }
+  // The selection the engine reports with its tree (§14.7 item 2), empty when nothing is selected: a caret alone is no selection.
+  [[nodiscard]] const std::vector<protocol::TextSelection> &accessibilitySelection() const { return accessibilitySelection_; }
   // Whether parts of the accessibility tree are still being loaded.
   [[nodiscard]] bool loadingAccessibilityParts() const { return !accessibilityParts_.empty(); }
   [[nodiscard]] qint64 documentId() const { return documentId_; }
@@ -157,9 +176,27 @@ public:
 
   // Relay input to the engine (engine protocol §6.5). Each returns the request's identifier, or 0 if nothing was sent (no document).
   qint64 sendKey(const protocol::KeyInput &key);
-  qint64 sendText(const QString &text);
+  // Text that replaces the range replace, given in the text of its node as the engine last sent it, or without a range the selection, or
+  // is inserted at the caret when nothing is selected (§14.4). A deletion is empty text with a range.
+  qint64 sendText(const QString &text, const std::optional<protocol::TextReplace> &replace = std::nullopt);
   qint64 sendComposition(protocol::CompositionPhase phase, const QString &text = {}, int selectionStart = 0, int selectionEnd = 0);
   qint64 sendPointer(const protocol::PointerInput &pointer);
+  // Sets the selection from anchor to focus, a caret where they are equal (§14.4).
+  qint64 sendSelection(const protocol::TextPosition &anchor, const protocol::TextPosition &focus);
+  // Asks which text position lies at a point, in device-independent pixels from the view origin (§14.4); hitAnswered gives the answer.
+  // Platform interfaces that must answer at once use the accessibility tree's character boxes instead (DocumentCanvas::characterAt).
+  qint64 queryHit(QPointF viewPoint);
+
+  // The platform's clipboard actions (§14.5), for the user's own copy, cut and paste: the clipboard's keys (DocumentCanvas) and the
+  // commands with shell_action. Each does nothing without a document, or when the shell and the engine list no clipboard format in common,
+  // so that a cut never deletes what the shell could not put on the clipboard.
+  Q_INVOKABLE void copy();
+  Q_INVOKABLE void cut();
+  Q_INVOKABLE void paste();
+  // Carries out a shell_action of the UI manifest (copy, cut or paste); returns whether the shell knows it (§14.3).
+  bool carryOutShellAction(const QString &action);
+  // Carries out a command of the UI manifest whose shell_action the shell knows, from a menu or the ribbon; returns whether it was one.
+  Q_INVOKABLE bool carryOut(const QString &commandId);
 
 signals:
   void statusChanged();
@@ -180,6 +217,8 @@ signals:
   void accessibilityChanged(const QList<quint64> &changedNodes);
   // The engine refused an input message, for example text over the mock document's length limit. errorCode is the protocol's error code.
   void inputRefused(const QString &errorCode);
+  // The answer to queryHit: the text position at the point, or none when the point is on no page or the engine refused the query.
+  void hitAnswered(qint64 requestId, const std::optional<bayan::protocol::Hit> &hit);
 
 private:
   void startSession();
@@ -212,9 +251,14 @@ private:
   void loadAccessibilityParts();
   void sendView();
   qint64 sendForDocument(const QString &type, QJsonObject payload);
+  void onHitReply(qint64 requestId, bool ok, const QJsonObject &payload);
+  void copyToClipboard(bool cut);
+  void onCopyReply(bool ok, const QJsonObject &payload, const QJsonObject &error);
   // The engine broke the protocol, or stopped after using up its restarts: the session stops for good, with the stop message.
   void fail();
   void releaseDocumentBlob();
+  // Releases the blobs of the clipboard's bytes of every input.paste the engine has not answered yet.
+  void releasePasteBlobs();
 
   Engine &engine_;
   SessionTracker tracker_;
@@ -232,12 +276,14 @@ private:
   Offer taken_ = Offer::None;
   QString engineVersion_;
   QStringList features_;
+  QStringList clipboardFormats_;
   KeyBindings keyBindings_;
   qint64 documentId_ = 0;
   std::vector<protocol::Page> pages_;
   protocol::Overlay overlay_;
   std::optional<protocol::AccessibleTree> accessibilityTree_;
   std::optional<protocol::AccessibleCaret> accessibilityCaret_;
+  std::vector<protocol::TextSelection> accessibilitySelection_;
   View view_{.viewport = QRectF(0, 0, 1024, 768), .zoom = 1.0, .deviceScale = 1.0};
   std::optional<View> sentView_;
   // The placeholder document's bytes, held by the engine from doc.open until the engine has answered it.
@@ -252,6 +298,10 @@ private:
   // and first child, which are not asked for again until the tree or the node changes.
   std::map<qint64, protocol::MissingChildren> accessibilityParts_;
   std::set<std::pair<quint64, quint32>> refusedParts_;
+  // The query.hit and clipboard.copy requests the session waits for, and the blobs of each input.paste until the engine has answered it.
+  std::set<qint64> hitRequests_;
+  std::set<qint64> copyRequests_;
+  std::map<qint64, std::vector<BlobId>> pasteBlobs_;
 };
 
 } // namespace bayan

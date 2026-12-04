@@ -13,10 +13,15 @@
 #include "pixelprobe.h"
 
 #include <QtCore/QDir>
+#include <QtCore/QFile>
+#include <QtCore/QJsonArray>
+#include <QtCore/QJsonDocument>
 #include <QtCore/QList>
+#include <QtCore/QMimeData>
 #include <QtGui/QAccessible>
 #include <QtGui/QAccessibleEditableTextInterface>
 #include <QtGui/QAccessibleTextInterface>
+#include <QtGui/QClipboard>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QInputMethodEvent>
 #include <QtGui/QStyleHints>
@@ -28,7 +33,9 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -268,6 +275,153 @@ void recordEvent(QAccessibleEvent *event) {
   recordedEvents().push_back(recorded);
 }
 
+// The messages that the session sends, as the engine accepted them, and the bytes of the blobs of every input.paste as they were when it
+// was sent (the session releases them once the engine has answered).
+class SentMessages {
+public:
+  explicit SentMessages(bayan::Engine &engine) : engine_(engine) {
+    engine_.setSentObserverForTesting([this](const QJsonObject &envelope) {
+      sent_.append(envelope);
+      if (envelope.value(u"type"_s) == u"input.paste"_s) {
+        for (const auto &item : envelope.value(u"payload"_s).toObject().value(u"items"_s).toArray()) {
+          const auto blob = static_cast<bayan::BlobId>(item.toObject().value(u"blob"_s).toInteger(0));
+          pasted_.emplace(blob, engine_.blob(blob).value_or(QByteArray()));
+        }
+      }
+    });
+  }
+  ~SentMessages() { engine_.setSentObserverForTesting({}); }
+  SentMessages(const SentMessages &) = delete;
+  SentMessages &operator=(const SentMessages &) = delete;
+  SentMessages(SentMessages &&) = delete;
+  SentMessages &operator=(SentMessages &&) = delete;
+
+  // The type and payload, without doc_id, of every message sent of one of these types, in order.
+  [[nodiscard]] QList<QJsonObject> of(const QStringList &types) const {
+    QList<QJsonObject> found;
+    for (const QJsonObject &envelope : sent_) {
+      if (types.contains(envelope.value(u"type"_s).toString())) {
+        QJsonObject payload = envelope.value(u"payload"_s).toObject();
+        payload.remove(u"doc_id"_s);
+        found.append(QJsonObject{{u"type"_s, envelope.value(u"type"_s)}, {u"payload"_s, payload}});
+      }
+    }
+    return found;
+  }
+  // The input messages sent, which the engine reads as the user's input.
+  [[nodiscard]] QList<QJsonObject> inputs() const {
+    return of({u"input.key"_s, u"input.text"_s, u"input.select"_s, u"input.composition"_s, u"input.paste"_s, u"input.pointer"_s});
+  }
+  [[nodiscard]] QByteArray pastedBytes(const QJsonObject &item) const {
+    const auto found = pasted_.find(static_cast<bayan::BlobId>(item.value(u"blob"_s).toInteger(0)));
+    return found == pasted_.end() ? QByteArray() : found->second;
+  }
+  void clear() {
+    sent_.clear();
+    pasted_.clear();
+  }
+
+private:
+  bayan::Engine &engine_;
+  QList<QJsonObject> sent_;
+  std::map<bayan::BlobId, QByteArray> pasted_;
+};
+
+// The editable line as the engine shows it: its text, and its selection's anchor and focus (both the caret's when nothing is selected).
+struct LineState {
+  QString text;
+  int anchor = -1;
+  int focus = -1;
+  friend bool operator==(const LineState &, const LineState &) = default;
+};
+
+// Lets QTest print a line state when a comparison fails (found by argument-dependent lookup).
+char *toString(const LineState &state) {
+  return qstrdup(u"\"%1\" from %2 to %3"_s.arg(state.text).arg(state.anchor).arg(state.focus).toUtf8().constData());
+}
+
+LineState lineState(const bayan::DocumentSession &session) {
+  const auto *node = editableNode(session.accessibilityTree());
+  const auto caret = session.accessibilityCaret();
+  if (node == nullptr || !caret || caret->node != node->id) {
+    return {.text = u"<no caret in the editable line>"_s};
+  }
+  LineState state{.text = node->text, .anchor = caret->offset, .focus = caret->offset};
+  for (const bayan::protocol::TextSelection &selection : session.accessibilitySelection()) {
+    if (selection.anchor.node == node->id && selection.focus.node == node->id) {
+      state.anchor = selection.anchor.offset;
+      state.focus = selection.focus.offset;
+    }
+  }
+  return state;
+}
+
+// Gives the editable line a text and a selection with the session's own messages, and waits until the engine shows them.
+bool setLine(const Fixture &fixture, const QString &text, int anchor, int focus) {
+  const auto *node = editableNode(fixture.session->accessibilityTree());
+  if (node == nullptr) {
+    return false;
+  }
+  const quint64 id = node->id;
+  fixture.session->sendText(text, bayan::protocol::TextReplace{.node = id, .start = 0, .end = static_cast<int>(node->text.size())});
+  fixture.session->sendSelection({.node = id, .offset = anchor}, {.node = id, .offset = focus});
+  const LineState wanted{.text = text, .anchor = anchor, .focus = focus};
+  return QTest::qWaitFor([&fixture, &wanted] { return lineState(*fixture.session) == wanted; });
+}
+
+// Where the editable line's text starts in the canvas's accessible text.
+int lineStart(const Fixture &fixture) {
+  const auto *node = editableNode(fixture.session->accessibilityTree());
+  const auto *segment = node != nullptr ? fixture.canvas->accessibleText().segmentOf(node->id) : nullptr;
+  return segment != nullptr ? segment->start : -1;
+}
+
+// Clipboard content that records each format the shell asks it for, as a platform's clipboard would answer it.
+class RecordingMimeData final : public QMimeData {
+public:
+  RecordingMimeData(std::map<QString, QByteArray> contents, std::shared_ptr<QStringList> asked)
+      : contents_(std::move(contents)), asked_(std::move(asked)) {}
+  [[nodiscard]] QStringList formats() const override {
+    QStringList formats;
+    for (const auto &[format, bytes] : contents_) {
+      formats.append(format);
+    }
+    return formats;
+  }
+  [[nodiscard]] bool hasFormat(const QString &mimeType) const override { return contents_.contains(mimeType); }
+
+protected:
+  [[nodiscard]] QVariant retrieveData(const QString &mimeType, QMetaType /*type*/) const override {
+    asked_->append(mimeType);
+    const auto found = contents_.find(mimeType);
+    return found == contents_.end() ? QVariant() : QVariant(found->second);
+  }
+
+private:
+  std::map<QString, QByteArray> contents_;
+  std::shared_ptr<QStringList> asked_;
+};
+
+// Puts clipboard content on the platform's clipboard that offers plain text, HTML and a PNG image, the image as Qt makes it by decoding a
+// Windows bitmap, and returns the list of the formats that are asked for.
+std::shared_ptr<QStringList> offerOnTheClipboard(const QString &text) {
+  auto asked = std::make_shared<QStringList>();
+  QGuiApplication::clipboard()->setMimeData(new RecordingMimeData( // NOLINT(cppcoreguidelines-owning-memory): the clipboard owns it.
+      {
+          {u"text/plain"_s, text.toUtf8()},
+          {u"text/html"_s, "<b>bold</b>"_ba},
+          {u"image/png"_s, "\x89PNG\r\n\x1a\n"_ba},
+      },
+      asked));
+  return asked;
+}
+
+// The conformance vectors of one area, from the repository's copies (engine protocol §15).
+QJsonArray conformanceCases(const QString &area) {
+  QFile file(u":/bayan/test/conformance/"_s + area + u".json"_s);
+  return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object().value(u"cases"_s).toArray() : QJsonArray();
+}
+
 } // namespace
 
 class TestCanvas final : public QObject {
@@ -295,7 +449,7 @@ private slots:
   void accentMenuReplacesTheCharacterBeforeTheCaret();
   void endingACompositionCommitsItOnceOnWindows();
   void endingACompositionOnMacOSAndLinuxNeedsNoReset();
-  void deletingAroundTheCaretStaysInTheEditableText();
+  void replacementsStayInTheEditableText();
   void clickMovesTheCaret();
   void doubleClickIsTwoPressesAndTwoReleases();
   void inputMethodSeesTheCaretAndTheTextAroundIt();
@@ -303,6 +457,16 @@ private slots:
   void accessibilityExposesEveryChildOfANodeLoadedInParts();
   void accessibilityReportsTextAndCaretChanges();
   void accessibleEditingGoesThroughTheEngine();
+  void aReplacementIsOneMessageAlsoAcrossSurrogatePairs();
+  void deletingTheSelectedRangeNamesItsRange();
+  void caretAndSelectionGoThroughTheEngine();
+  void offsetAtPointAgreesWithTheEnginesHitTest();
+  void accessibleTextHasTheEnginesLanguagesDirectionsAndLines();
+  void textInputConformanceCasesGoThroughQtsInterfaces();
+  void pasteReadsOnlyTheFormatsBothSidesList();
+  void pasteReadsNothingWithoutAFormatInCommon();
+  void copyAndCutWriteTheEnginesBytes();
+  void copyCutAndPasteReachTheEnginesText();
   void destroyingTheWindowWhileTilesRenderIsSafe();
 };
 
@@ -479,9 +643,9 @@ void TestCanvas::theWheelScrollsAndZooms() {
 void TestCanvas::onlyTheManifestsKeysGoToTheEngine() {
   // Engine protocol §14.3: a press goes to the engine as input.key exactly when the manifest's key data say so, which both engines resolve
   // for this platform: the document keys (Page Up, Page Down, Home, End and the arrows, with any modifiers, Escape) and the bindings
-  // (Control +B, or Command+B on macOS, which Qt reports as Control there). Typed text goes as input.text only. Control with =, +, - or 0,
-  // which no manifest binds yet, the clipboard keys, which are the shell's, Tab and the modifier keys themselves stay with Qt. The view
-  // neither scrolls nor zooms.
+  // (Control +B, or Command+B on macOS, which Qt reports as Control there). Typed text goes as input.text only. The clipboard keys are the
+  // shell's, which carries them out through the platform's clipboard (§14.5): clipboard.copy and input.paste, never input.key. Control with
+  // =, +, - or 0, which no manifest binds yet, Tab and the modifier keys themselves stay with Qt. The view neither scrolls nor zooms.
   const auto fixture = openDocument();
   QVERIFY(fixture);
   bayan::DocumentCanvas &canvas = *fixture->canvas;
@@ -490,6 +654,8 @@ void TestCanvas::onlyTheManifestsKeysGoToTheEngine() {
   QTest::qWait(300); // Lets a view.set scheduled while the document opened go out first.
   QStringList sent;
   engine.setSentObserverForTesting([&sent](const QJsonObject &envelope) { sent.append(envelope.value(u"type"_s).toString()); });
+  // Text to paste, in the one format that both sides list.
+  QGuiApplication::clipboard()->setText(u"x"_s);
   struct Press {
     Qt::Key key;
     Qt::KeyboardModifiers modifiers;
@@ -514,8 +680,8 @@ void TestCanvas::onlyTheManifestsKeysGoToTheEngine() {
       {.key = Qt::Key_Plus, .modifiers = Qt::ControlModifier, .text = {}, .messages = {}},
       {.key = Qt::Key_Minus, .modifiers = Qt::ControlModifier, .text = {}, .messages = {}},
       {.key = Qt::Key_0, .modifiers = Qt::ControlModifier, .text = {}, .messages = {}},
-      {.key = Qt::Key_C, .modifiers = Qt::ControlModifier, .text = {}, .messages = {}},
-      {.key = Qt::Key_V, .modifiers = Qt::ControlModifier, .text = {}, .messages = {}},
+      {.key = Qt::Key_C, .modifiers = Qt::ControlModifier, .text = {}, .messages = {u"clipboard.copy"_s}},
+      {.key = Qt::Key_V, .modifiers = Qt::ControlModifier, .text = {}, .messages = {u"input.paste"_s}},
       {.key = Qt::Key_F6, .modifiers = Qt::NoModifier, .text = {}, .messages = {}},
   };
   for (const Press &press : presses) {
@@ -837,29 +1003,35 @@ void TestCanvas::endingACompositionOnMacOSAndLinuxNeedsNoReset() {
   QCOMPARE(ime.resets(), 0);
 }
 
-void TestCanvas::deletingAroundTheCaretStaysInTheEditableText() {
-  // The counts come from the input method. Without editable text (the stub), or with none around the caret (the mock document's empty
-  // line), the engine is not asked to delete anything.
+void TestCanvas::replacementsStayInTheEditableText() {
+  // The range comes from the input method, relative to the caret. Without editable text at the caret (the stub), there is nothing it could
+  // replace, and the engine is not asked to.
   const auto fixture = openDocument();
   QVERIFY(fixture);
   bayan::DocumentCanvas &canvas = *fixture->canvas;
   QTest::qWait(250); // Let a delayed view.set go first.
-  const qint64 before = fixture->engine->lastPostedRequest();
-  canvas.deleteAroundCaret(1'000'000, 1'000'000);
-  QCOMPARE(fixture->engine->lastPostedRequest(), before);
   if (!fixture->hasMockDocument()) {
     QVERIFY2(!mockDocumentRequired(), "the engine has no mock document");
+    const qint64 before = fixture->engine->lastPostedRequest();
+    sendIme(&canvas, QString(), {}, u"X"_s, -1'000'000, 2'000'000);
+    QCOMPARE(fixture->engine->lastPostedRequest(), before);
     return;
   }
-  // Replacements that reach beyond either end of the text delete up to that end.
-  typeText(fixture->window.get(), u"abc"_s);
+  // A range that reaches beyond both ends of the text replaces all of it.
+  typeText(fixture->window.get(), u"abcd"_s);
   QTest::keyClick(fixture->window.get(), Qt::Key_Left);
-  QTRY_COMPARE(caretOffset(*fixture->session), 2);
-  sendIme(&canvas, QString(), {}, u"X"_s, std::numeric_limits<int>::min(), std::numeric_limits<int>::max());
-  QTRY_COMPARE(editableText(*fixture->session), u"Xc"_s);
+  QTRY_COMPARE(caretOffset(*fixture->session), 3);
+  sendIme(&canvas, QString(), {}, u"X"_s, -1'000'000, 2'000'000);
+  QTRY_COMPARE(editableText(*fixture->session), u"X"_s);
   QTRY_COMPARE(caretOffset(*fixture->session), 1);
-  sendIme(&canvas, QString(), {}, u"Y"_s, 0, std::numeric_limits<int>::max());
-  QTRY_COMPARE(editableText(*fixture->session), u"XY"_s);
+  // The extremes of int count exactly: from the smallest, the largest ends one code unit before the caret, so "abc" goes, "d" stays.
+  QVERIFY(setLine(*fixture, u"abcd"_s, 4, 4));
+  sendIme(&canvas, QString(), {}, u"Y"_s, std::numeric_limits<int>::min(), std::numeric_limits<int>::max());
+  QTRY_COMPARE(editableText(*fixture->session), u"Yd"_s);
+  // From the caret to beyond the end.
+  QVERIFY(setLine(*fixture, u"abcd"_s, 1, 1));
+  sendIme(&canvas, QString(), {}, u"Z"_s, 0, std::numeric_limits<int>::max());
+  QTRY_COMPARE(editableText(*fixture->session), u"aZ"_s);
 }
 
 void TestCanvas::clickMovesTheCaret() {
@@ -949,8 +1121,7 @@ void TestCanvas::accessibilityExposesTheDocumentText() {
   QCOMPARE(accessible->role(), QAccessible::EditableText);
   QCOMPARE(accessible->text(QAccessible::Name), u"BayanDocs mock document"_s);
   const QAccessible::State state = accessible->state();
-  QVERIFY(state.focusable && state.focused && state.editable && state.multiLine);
-  QVERIFY(!state.selectableText); // The engine at the pinned core offers no selection yet.
+  QVERIFY(state.focusable && state.focused && state.editable && state.multiLine && state.selectableText);
   QVERIFY(accessible->parent() != nullptr);
   QAccessibleTextInterface *text = accessible->textInterface();
   QVERIFY(text != nullptr && accessible->editableTextInterface() != nullptr);
@@ -970,7 +1141,8 @@ void TestCanvas::accessibilityExposesTheDocumentText() {
   const QRect canvasRect = accessible->rect();
   QVERIFY(canvasRect.contains(text->characterRect(0).center()));
   QVERIFY(canvasRect.contains(text->characterRect(caret).center()));
-  QCOMPARE(text->offsetAtPoint(canvasRect.center()), -1);
+  // Outside every page, in the margin around them, no character lies.
+  QCOMPARE(text->offsetAtPoint(fixture->canvas->mapToGlobal(QPointF(2, 2)).toPoint()), -1);
 }
 
 void TestCanvas::accessibilityExposesEveryChildOfANodeLoadedInParts() {
@@ -1102,6 +1274,464 @@ void TestCanvas::accessibleEditingGoesThroughTheEngine() {
   QTest::qWait(100);
   QCOMPARE(editableText(*fixture->session), u"dicta"_s);
   QVERIFY(text->text(0, 9) == u"BayanDocs"_s);
+}
+
+void TestCanvas::aReplacementIsOneMessageAlsoAcrossSurrogatePairs() {
+  // AC-1: a replacement by an input method or through replaceText reaches the engine as one input.text with replace, which changes exactly
+  // that range, also for characters outside the Basic Multilingual Plane, and no Backspace or Delete is sent for it (engine protocol
+  // §14.4).
+  const auto fixture = openDocument();
+  QVERIFY(fixture);
+  if (!fixture->hasMockDocument()) {
+    QVERIFY2(!mockDocumentRequired(), "the engine has no mock document");
+    QSKIP("Needs the mock document of the real engine (BAYAN_ENGINE=sdk).");
+  }
+  const auto *node = editableNode(fixture->session->accessibilityTree());
+  QVERIFY(node != nullptr);
+  const auto id = static_cast<qint64>(node->id);
+  const auto replace = [id](const QString &text, int start, int end) {
+    return QJsonObject{
+        {u"type"_s, u"input.text"_s},
+        {u"payload"_s, QJsonObject{{u"text"_s, text}, {u"replace"_s, QJsonObject{{u"node"_s, id}, {u"start"_s, start}, {u"end"_s, end}}}}},
+    };
+  };
+  SentMessages sent(*fixture->engine);
+  // An input method replaces the emoji before "b", the code units 1 and 2 of "a😀b", counting from the caret at 4.
+  QVERIFY(setLine(*fixture, u"a😀b"_s, 4, 4));
+  sent.clear();
+  sendIme(fixture->canvas, QString(), {}, u"x"_s, -3, 2);
+  QTRY_COMPARE(lineState(*fixture->session), (LineState{.text = u"axb"_s, .anchor = 2, .focus = 2}));
+  QCOMPARE(sent.inputs(), QList<QJsonObject>{replace(u"x"_s, 1, 3)});
+  // A replacement that ends inside the emoji takes the whole emoji, and puts an emoji in its place.
+  QVERIFY(setLine(*fixture, u"a😀b"_s, 4, 4));
+  sent.clear();
+  sendIme(fixture->canvas, QString(), {}, u"🎉"_s, -2, 1);
+  QTRY_COMPARE(lineState(*fixture->session), (LineState{.text = u"a🎉b"_s, .anchor = 3, .focus = 3}));
+  QCOMPARE(sent.inputs(), QList<QJsonObject>{replace(u"🎉"_s, 1, 3)});
+  // A screen reader's replaceText and deleteText, in the accessible text's offsets.
+  QAccessibleInterface *accessible = QAccessible::queryAccessibleInterface(fixture->canvas);
+  QVERIFY(accessible != nullptr && accessible->editableTextInterface() != nullptr);
+  const int start = lineStart(*fixture);
+  sent.clear();
+  accessible->editableTextInterface()->replaceText(start + 1, start + 3, u"😀😀"_s);
+  QTRY_COMPARE(editableText(*fixture->session), u"a😀😀b"_s);
+  accessible->editableTextInterface()->deleteText(start + 3, start + 6);
+  QTRY_COMPARE(editableText(*fixture->session), u"a😀"_s);
+  QCOMPARE(sent.inputs(), (QList<QJsonObject>{replace(u"😀😀"_s, 1, 3), replace(QString(), 3, 6)}));
+}
+
+void TestCanvas::deletingTheSelectedRangeNamesItsRange() {
+  // A deletion of exactly the range that the engine has selected, forwards or backwards, still names its range (engine protocol §14.4):
+  // the shell never leaves it to the engine's selection, and the engine removes it.
+  const auto fixture = openDocument();
+  QVERIFY(fixture);
+  if (!fixture->hasMockDocument()) {
+    QVERIFY2(!mockDocumentRequired(), "the engine has no mock document");
+    QSKIP("Needs the mock document of the real engine (BAYAN_ENGINE=sdk).");
+  }
+  const auto id = static_cast<qint64>(editableNode(fixture->session->accessibilityTree())->id);
+  const QJsonObject deletion{
+      {u"type"_s, u"input.text"_s},
+      {u"payload"_s, QJsonObject{{u"text"_s, QString()}, {u"replace"_s, QJsonObject{{u"node"_s, id}, {u"start"_s, 1}, {u"end"_s, 4}}}}},
+  };
+  QAccessibleEditableTextInterface *editable = QAccessible::queryAccessibleInterface(fixture->canvas)->editableTextInterface();
+  QVERIFY(editable != nullptr);
+  SentMessages sent(*fixture->engine);
+  for (const auto &[anchor, focus] : {std::pair(1, 4), std::pair(4, 1)}) {
+    // A screen reader's deleteText, in the accessible text's offsets.
+    QVERIFY(setLine(*fixture, u"hello"_s, anchor, focus));
+    const int start = lineStart(*fixture);
+    sent.clear();
+    editable->deleteText(start + 1, start + 4);
+    QTRY_COMPARE(lineState(*fixture->session), (LineState{.text = u"ho"_s, .anchor = 1, .focus = 1}));
+    QCOMPARE(sent.inputs(), QList<QJsonObject>{deletion});
+    // An input method's replacement with no text, counted from the caret, which is the selection's focus.
+    QVERIFY(setLine(*fixture, u"hello"_s, anchor, focus));
+    sent.clear();
+    sendIme(fixture->canvas, QString(), {}, QString(), 1 - focus, 3);
+    QTRY_COMPARE(lineState(*fixture->session), (LineState{.text = u"ho"_s, .anchor = 1, .focus = 1}));
+    QCOMPARE(sent.inputs(), QList<QJsonObject>{deletion});
+  }
+}
+
+void TestCanvas::caretAndSelectionGoThroughTheEngine() {
+  // AC-2: setting the caret or a selection through Qt's text interface reaches the engine as input.select, and the interface, the input
+  // method and the screen readers' events report the engine's selection afterwards (engine protocol §14.4, §14.7 item 2).
+  const auto fixture = openDocument();
+  QVERIFY(fixture);
+  if (!fixture->hasMockDocument()) {
+    QVERIFY2(!mockDocumentRequired(), "the engine has no mock document");
+    QSKIP("Needs the mock document of the real engine (BAYAN_ENGINE=sdk).");
+  }
+  bayan::DocumentCanvas &canvas = *fixture->canvas;
+  typeText(fixture->window.get(), u"hello"_s);
+  QTRY_COMPARE(editableText(*fixture->session), u"hello"_s);
+  QAccessibleInterface *accessible = QAccessible::queryAccessibleInterface(&canvas);
+  QVERIFY(accessible != nullptr);
+  QAccessibleTextInterface *text = accessible->textInterface();
+  const int start = lineStart(*fixture);
+  const auto id = static_cast<qint64>(editableNode(fixture->session->accessibilityTree())->id);
+  const auto select = [id](int anchor, int focus) {
+    const QJsonObject from{{u"node"_s, id}, {u"offset"_s, anchor}};
+    const QJsonObject to{{u"node"_s, id}, {u"offset"_s, focus}};
+    return QJsonObject{{u"type"_s, u"input.select"_s}, {u"payload"_s, QJsonObject{{u"anchor"_s, from}, {u"focus"_s, to}}}};
+  };
+  SentMessages sent(*fixture->engine);
+  recordedEvents().clear();
+  const QAccessible::UpdateHandler previous = QAccessible::installUpdateHandler(&recordEvent);
+
+  text->setCursorPosition(start + 1);
+  QTRY_COMPARE(text->cursorPosition(), start + 1);
+  QCOMPARE(text->selectionCount(), 0);
+  text->setSelection(0, start + 1, start + 4);
+  QTRY_COMPARE(text->selectionCount(), 1);
+  int from = -1;
+  int to = -1;
+  text->selection(0, &from, &to);
+  QCOMPARE(std::pair(from, to), std::pair(start + 1, start + 4));
+  QCOMPARE(text->cursorPosition(), start + 4);
+  QCOMPARE(lineState(*fixture->session), (LineState{.text = u"hello"_s, .anchor = 1, .focus = 4}));
+  // The input method sees the selection too.
+  QCOMPARE(canvas.inputMethodQuery(Qt::ImAnchorPosition).toInt(), 1);
+  QCOMPARE(canvas.inputMethodQuery(Qt::ImCursorPosition).toInt(), 4);
+  QCOMPARE(canvas.inputMethodQuery(Qt::ImCurrentSelection).toString(), u"ell"_s);
+  // A selection backwards keeps its direction: the caret goes to its focus, the start.
+  text->addSelection(start + 4, start + 2);
+  QTRY_COMPARE(text->cursorPosition(), start + 2);
+  text->selection(0, &from, &to);
+  QCOMPARE(std::pair(from, to), std::pair(start + 2, start + 4));
+  // Removing the selection leaves the caret where it was.
+  text->removeSelection(0);
+  QTRY_COMPARE(text->selectionCount(), 0);
+  QCOMPARE(text->cursorPosition(), start + 2);
+  QAccessible::installUpdateHandler(previous);
+  QCOMPARE(sent.of({u"input.select"_s}), (QList<QJsonObject>{select(1, 1), select(1, 4), select(4, 2), select(2, 2)}));
+  QVERIFY(
+      std::ranges::any_of(recordedEvents(), [](const RecordedEvent &event) { return event.type == QAccessible::TextSelectionChanged; }));
+  // Typing replaces a selection the interface made.
+  text->setSelection(0, start, start + 5);
+  QTRY_COMPARE(text->selectionCount(), 1);
+  typeText(fixture->window.get(), u"x"_s);
+  QTRY_COMPARE(lineState(*fixture->session), (LineState{.text = u"x"_s, .anchor = 1, .focus = 1}));
+}
+
+void TestCanvas::offsetAtPointAgreesWithTheEnginesHitTest() {
+  // AC-3: offsetAtPoint gives the character whose box holds the point and -1 elsewhere, from the accessibility tree's character boxes,
+  // and agrees with query.hit's character for the same points (engine protocol §14.4).
+  const auto fixture = openDocument();
+  QVERIFY(fixture);
+  if (!fixture->hasMockDocument()) {
+    QVERIFY2(!mockDocumentRequired(), "the engine has no mock document");
+    QSKIP("Needs the mock document of the real engine (BAYAN_ENGINE=sdk).");
+  }
+  bayan::DocumentCanvas &canvas = *fixture->canvas;
+  QVERIFY(setLine(*fixture, u"ab😀 كتاب cd"_s, 0, 0));
+  QAccessibleTextInterface *text = QAccessible::queryAccessibleInterface(&canvas)->textInterface();
+  std::map<qint64, std::optional<bayan::protocol::Hit>> answers;
+  QObject::connect(fixture->session.get(), &bayan::DocumentSession::hitAnswered, fixture->session.get(),
+                   [&answers](qint64 request, const std::optional<bayan::protocol::Hit> &hit) { answers.emplace(request, hit); });
+  // The engine's answer for a point of the canvas, as an offset of the accessible text: the character whose box holds it, or -1.
+  const auto engineCharacter = [&](QPointF itemPoint) {
+    const qint64 request = fixture->session->queryHit(canvas.geometry().viewPoint(itemPoint));
+    if (request <= 0 || !QTest::qWaitFor([&] { return answers.contains(request); })) {
+      return -2;
+    }
+    const auto hit = answers.at(request);
+    return hit && hit->character ? canvas.accessibleText().offsetOf(hit->node, *hit->character).value_or(-3) : -1;
+  };
+  // Points in and around characters of every node with text: the middle of a box, just inside and just outside its edges, in BLU from the
+  // engine's own boxes, and whole pixels for offsetAtPoint, which Qt gives in screen coordinates.
+  const bayan::AccessibleText &all = canvas.accessibleText();
+  int checked = 0;
+  int onCharacters = 0;
+  for (const bayan::AccessibleText::Segment &segment : all.segments()) {
+    if (!segment.bounds || segment.chars.empty()) {
+      continue;
+    }
+    const int page = segment.bounds->page;
+    for (const std::size_t index : {std::size_t{0}, segment.chars.size() / 2, segment.chars.size() - 1}) {
+      const bayan::protocol::BluRect box = segment.chars.at(index).rect;
+      const QRectF item = canvas.itemRectFor(page, box).value_or(QRectF());
+      QVERIFY(!item.isEmpty());
+      // Whole pixels of the screen through offsetAtPoint, as screen readers ask; at a fractional scale such a point is no whole pixel of
+      // the canvas, so the engine is asked about the canvas's point that it is.
+      for (const QPointF point :
+           {item.center(), QPointF(item.center().x(), item.top() - 3), QPointF(item.right() + 40, item.center().y())}) {
+        const QPoint screen = canvas.mapToGlobal(point).toPoint();
+        const int expected = engineCharacter(canvas.mapFromGlobal(QPointF(screen)));
+        QCOMPARE(text->offsetAtPoint(screen), expected);
+        onCharacters += expected >= 0 ? 1 : 0;
+        ++checked;
+      }
+      // The exact edges, in BLU: a box holds its left and top edges, not its right and bottom ones. The point of the canvas whose view
+      // point the engine converts back into exactly this point of the page.
+      const double perBlu = canvas.zoom() / static_cast<double>(bayan::protocol::kBluPerDip);
+      const auto at = [&](qint64 x, qint64 y) {
+        const bayan::protocol::Page &shown = fixture->session->pages().at(static_cast<std::size_t>(page));
+        return canvas.geometry().origin() + QPointF(static_cast<double>(shown.x + x) * perBlu, static_cast<double>(shown.y + y) * perBlu);
+      };
+      for (const QPointF point :
+           {at(box.x, box.y), at(box.right(), box.y), at(box.x, box.bottom()), at(box.right() - 1, box.bottom() - 1)}) {
+        QCOMPARE(canvas.characterAt(point), engineCharacter(point));
+        ++checked;
+      }
+    }
+  }
+  // Outside every page and between pages there is no character, nor before the engine knew where anything is.
+  for (const QPointF point : {QPointF(2, 2), QPointF(canvas.width() - 2, 2)}) {
+    QCOMPARE(text->offsetAtPoint(canvas.mapToGlobal(point).toPoint()), -1);
+    QCOMPARE(engineCharacter(point), -1);
+  }
+  QVERIFY2(checked >= 100 && onCharacters >= 30, qPrintable(u"%1 points, %2 on characters"_s.arg(checked).arg(onCharacters)));
+}
+
+void TestCanvas::accessibleTextHasTheEnginesLanguagesDirectionsAndLines() {
+  // AC-5: Qt's text attributes and line boundaries for the mock document's Arabic paragraph (node 35) report rtl, its language and its
+  // run in another language, and its lines as line_starts gives them (engine protocol §14.7 item 2).
+  const auto fixture = openDocument();
+  QVERIFY(fixture);
+  if (!fixture->hasMockDocument()) {
+    QVERIFY2(!mockDocumentRequired(), "the engine has no mock document");
+    QSKIP("Needs the mock document of the real engine (BAYAN_ENGINE=sdk).");
+  }
+  // The node as the engine describes it: Arabic, right to left, with an English run from 52 to 64 and lines starting at 0 and 84.
+  const std::optional<bayan::protocol::AccessibleTree> &tree = fixture->session->accessibilityTree();
+  if (!tree) {
+    QFAIL("the engine sent no accessibility tree");
+  }
+  const bayan::protocol::AccessibleNode *arabic = tree->find(35);
+  QVERIFY(arabic != nullptr);
+  QCOMPARE(arabic->lang, u"ar"_s);
+  QVERIFY(arabic->dir == bayan::protocol::TextDirection::Rtl);
+  QCOMPARE(arabic->runs,
+           (std::vector<bayan::protocol::TextRun>{{.start = 52, .end = 64, .lang = u"en"_s, .dir = bayan::protocol::TextDirection::Ltr}}));
+  QCOMPARE(arabic->lineStarts, (std::vector<int>{0, 84}));
+  QAccessibleInterface *accessible = QAccessible::queryAccessibleInterface(fixture->canvas);
+  QAccessibleTextInterface *text = accessible->textInterface();
+  const bayan::AccessibleText::Segment *segment = fixture->canvas->accessibleText().segmentOf(35);
+  QVERIFY(segment != nullptr);
+  const int base = segment->start;
+  const QString all = text->text(0, text->characterCount());
+  int start = -1;
+  int end = -1;
+  // Arabic up to the run, the run in English, then Arabic again.
+  QCOMPARE(text->attributes(base, &start, &end), u"language:ar;writing-mode:rl;"_s);
+  QCOMPARE(std::pair(start, end), std::pair(base, base + 52));
+  QCOMPARE(text->attributes(base + 60, &start, &end), u"language:en;writing-mode:lr;"_s);
+  QCOMPARE(std::pair(start, end), std::pair(base + 52, base + 64));
+  QCOMPARE(text->attributes(base + 64, &start, &end), u"language:ar;writing-mode:rl;"_s);
+  QVERIFY(start == base + 64 && end > base + 64 && end <= segment->end() + 1);
+  // The document is English, left to right, the direction of every node that sets none, and the language of the canvas as an object.
+  QCOMPARE(text->attributes(0, &start, &end), u"language:en;writing-mode:lr;"_s);
+  QCOMPARE(accessible->attributesInterface()->attributeKeys(), QList<QAccessible::Attribute>{QAccessible::Attribute::Locale});
+  QCOMPARE(accessible->attributesInterface()->attributeValue(QAccessible::Attribute::Locale).toLocale(), QLocale(u"en"_s));
+  // Lines where line_starts puts them, the second holding the line break after the paragraph.
+  QCOMPARE(text->textAtOffset(base + 10, QAccessible::LineBoundary, &start, &end), all.mid(base, 84));
+  QCOMPARE(std::pair(start, end), std::pair(base, base + 84));
+  QCOMPARE(text->textAtOffset(base + 84, QAccessible::LineBoundary, &start, &end), all.mid(base + 84, segment->end() + 1 - base - 84));
+  QCOMPARE(std::pair(start, end), std::pair(base + 84, segment->end() + 1));
+  QCOMPARE(text->textAfterOffset(base, QAccessible::LineBoundary, &start, &end), all.mid(base + 84, segment->end() + 1 - base - 84));
+  QCOMPARE(text->textBeforeOffset(base + 84, QAccessible::LineBoundary, &start, &end), all.mid(base, 84));
+  QCOMPARE(std::pair(start, end), std::pair(base, base + 84));
+}
+
+void TestCanvas::textInputConformanceCasesGoThroughQtsInterfaces() {
+  // AC-6: the shell cases of text-input.json (engine protocol §15), each a platform's edit through Qt's own interfaces (the text and
+  // editable-text interfaces, an input-method event), against the real engine: the shell sends exactly the case's message, and the engine
+  // shows the case's text and selection afterwards. unit.conformance checks the message of every case without an engine.
+  const auto fixture = openDocument();
+  QVERIFY(fixture);
+  if (!fixture->hasMockDocument()) {
+    QVERIFY2(!mockDocumentRequired(), "the engine has no mock document");
+    QSKIP("Needs the mock document of the real engine (BAYAN_ENGINE=sdk).");
+  }
+  QAccessibleInterface *accessible = QAccessible::queryAccessibleInterface(fixture->canvas);
+  QAccessibleTextInterface *text = accessible->textInterface();
+  QAccessibleEditableTextInterface *editable = accessible->editableTextInterface();
+  SentMessages sent(*fixture->engine);
+  int run = 0;
+  for (const auto &value : conformanceCases(u"text-input"_s)) {
+    const QJsonObject testCase = value.toObject();
+    const QJsonArray parties = testCase.value(u"for"_s).toArray();
+    if (!parties.contains(QJsonValue(u"shell"_s))) {
+      continue;
+    }
+    const QString id = testCase.value(u"id"_s).toString();
+    const QJsonObject before = testCase.value(u"before"_s).toObject();
+    QVERIFY2(!before.contains(u"composition"_s), qPrintable(id + u": a composition, which this test does not set up"_s));
+    QCOMPARE(before.value(u"node"_s).toInteger(), static_cast<qint64>(editableNode(fixture->session->accessibilityTree())->id));
+    const QString initial = before.value(u"text"_s).toString();
+    const int focus = before.value(u"focus"_s).toInt(static_cast<int>(initial.size()));
+    const int anchor = before.value(u"anchor"_s).toInt(focus);
+    QVERIFY2(setLine(*fixture, initial, anchor, focus), qPrintable(id));
+    const int start = lineStart(*fixture);
+    sent.clear();
+    const QJsonObject platform = testCase.value(u"platform"_s).toObject();
+    const QString newText = platform.value(u"text"_s).toString();
+    if (const QJsonObject range = platform.value(u"replace"_s).toObject(); !range.isEmpty()) {
+      editable->replaceText(start + range.value(u"start"_s).toInt(), start + range.value(u"end"_s).toInt(), newText);
+    } else if (const QJsonObject fromCaret = platform.value(u"replace_from_caret"_s).toObject(); !fromCaret.isEmpty()) {
+      sendIme(fixture->canvas, QString(), {}, newText, fromCaret.value(u"from"_s).toInt(), fromCaret.value(u"length"_s).toInt());
+    } else if (platform.contains(u"insert"_s)) {
+      editable->insertText(start + platform.value(u"insert"_s).toInt(), newText);
+    } else if (const QJsonObject deletion = platform.value(u"delete"_s).toObject(); !deletion.isEmpty()) {
+      editable->deleteText(start + deletion.value(u"start"_s).toInt(), start + deletion.value(u"end"_s).toInt());
+    } else if (const QJsonObject selection = platform.value(u"select"_s).toObject(); !selection.isEmpty()) {
+      text->setSelection(0, start + selection.value(u"anchor"_s).toInt(), start + selection.value(u"focus"_s).toInt());
+    } else if (platform.contains(u"caret"_s)) {
+      text->setCursorPosition(start + platform.value(u"caret"_s).toInt());
+    } else {
+      QFAIL(qPrintable(id + u": a platform edit that this test does not know"_s));
+    }
+    QCOMPARE(sent.inputs(), QList<QJsonObject>{testCase.value(u"send"_s).toObject()});
+    const QJsonObject expected = testCase.value(u"expect"_s).toObject();
+    const LineState wanted{
+        .text = expected.value(u"text"_s).toString(),
+        .anchor = expected.value(u"anchor"_s).toInt(),
+        .focus = expected.value(u"focus"_s).toInt(),
+    };
+    QTRY_COMPARE(lineState(*fixture->session), wanted);
+    ++run;
+  }
+  QCOMPARE(run, 7);
+}
+
+void TestCanvas::pasteReadsOnlyTheFormatsBothSidesList() {
+  // AC-4, paste: the clipboard key and the command edit.paste send the clipboard's bytes for the formats that the shell and the engine
+  // both list, text/plain, as raw UTF-8; the clipboard is asked for nothing else, so neither its HTML nor the PNG image that Qt makes by
+  // decoding a Windows bitmap is read or passed on (engine protocol §14.5). Works with either engine.
+  const auto fixture = openDocument();
+  QVERIFY(fixture);
+  QCOMPARE(fixture->session->engineClipboardFormats(), QStringList{u"text/plain"_s});
+  SentMessages sent(*fixture->engine);
+  const QString pasted = u"héllo ✓ 😀"_s;
+  const auto paste = [&fixture](bool withKey) {
+    if (withKey) {
+      QTest::keyClick(fixture->window.get(), Qt::Key_V, Qt::ControlModifier);
+    } else {
+      QVERIFY(fixture->session->carryOut(u"edit.paste"_s));
+    }
+  };
+  for (const bool withKey : {true, false}) {
+    const auto asked = offerOnTheClipboard(pasted);
+    sent.clear();
+    paste(withKey);
+    const QList<QJsonObject> inputs = sent.inputs();
+    QCOMPARE(inputs.size(), 1);
+    QCOMPARE(inputs.at(0).value(u"type"_s), u"input.paste"_s);
+    const QJsonArray items = inputs.at(0).value(u"payload"_s).toObject().value(u"items"_s).toArray();
+    QCOMPARE(items.size(), 1);
+    QCOMPARE(items.at(0).toObject().value(u"mime"_s), u"text/plain"_s);
+    QCOMPARE(sent.pastedBytes(items.at(0).toObject()), pasted.toUtf8());
+    QCOMPARE(*asked, QStringList{u"text/plain"_s});
+  }
+  if (fixture->hasMockDocument()) {
+    QTRY_COMPARE(editableText(*fixture->session), pasted + pasted);
+  } else {
+    QVERIFY2(!mockDocumentRequired(), "the engine has no mock document");
+  }
+}
+
+void TestCanvas::pasteReadsNothingWithoutAFormatInCommon() {
+  // The stub's switch makes the engine list formats that the shell does not exchange (the shell lists text/plain only): an image/png that
+  // Qt would make by decoding a Windows bitmap and HTML that it would cut out of CF_HTML are never asked for, and with no format in common
+  // the clipboard is not read at all and nothing is sent (engine protocol §14.5).
+  for (const QJsonArray &formats : {QJsonArray{u"image/png"_s, u"text/html"_s}, QJsonArray{u"image/png"_s, u"text/plain"_s}}) {
+    const auto fixture = openDocument(QSize(900, 700), QJsonObject{{u"test"_s, QJsonObject{{u"clipboard_formats"_s, formats}}}});
+    if (!fixture) {
+      QVERIFY2(!bayan::Engine::version().endsWith(u"-stub"_s), "the stub refused its clipboard_formats switch");
+      QSKIP("Needs the stub's clipboard_formats test switch.");
+    }
+    SentMessages sent(*fixture->engine);
+    const auto asked = offerOnTheClipboard(u"text"_s);
+    QTest::keyClick(fixture->window.get(), Qt::Key_V, Qt::ControlModifier);
+    const bool common = formats.contains(QJsonValue(u"text/plain"_s));
+    QCOMPARE(*asked, common ? QStringList{u"text/plain"_s} : QStringList());
+    QCOMPARE(sent.of({u"input.paste"_s}).size(), common ? 1 : 0);
+    // Without a format in common, a copy or a cut is not even asked for: a cut would delete what the shell could not put on the clipboard.
+    sent.clear();
+    QTest::keyClick(fixture->window.get(), Qt::Key_X, Qt::ControlModifier);
+    QCOMPARE(sent.of({u"clipboard.copy"_s}).size(), common ? 1 : 0);
+  }
+}
+
+void TestCanvas::copyAndCutWriteTheEnginesBytes() {
+  // AC-4, copy and cut: the clipboard keys and the commands edit.copy and edit.cut send clipboard.copy, and the shell writes the reply's
+  // items to the platform's clipboard as raw bytes, for the formats both sides list only, and releases every blob of the reply (engine
+  // protocol §14.5). The stub's switch gives the reply's items.
+  const QJsonArray items{
+      QJsonObject{{u"mime"_s, u"text/html"_s}, {u"text"_s, u"<p>copied</p>"_s}},
+      QJsonObject{{u"mime"_s, u"text/plain"_s}, {u"text"_s, u"copied ✓ 😀"_s}},
+      QJsonObject{{u"mime"_s, u"text/plain"_s}, {u"text"_s, u"a second text, which is not read"_s}},
+  };
+  const auto fixture = openDocument(QSize(900, 700), QJsonObject{{u"test"_s, QJsonObject{{u"clipboard_copy"_s, items}}}});
+  if (!fixture) {
+    QVERIFY2(!bayan::Engine::version().endsWith(u"-stub"_s), "the stub refused its clipboard_copy switch");
+    QSKIP("Needs the stub's clipboard_copy test switch.");
+  }
+  // The blobs of each reply, which must be gone once the session has handled it.
+  QList<bayan::BlobId> replyBlobs;
+  QObject::connect(fixture->engine.get(), &bayan::Engine::replyReceived, fixture->engine.get(),
+                   [&replyBlobs](qint64 /*request*/, bool ok, const QJsonObject &payload, const QJsonObject & /*error*/) {
+                     for (const auto &item : ok ? payload.value(u"items"_s).toArray() : QJsonArray()) {
+                       replyBlobs.append(static_cast<bayan::BlobId>(item.toObject().value(u"blob"_s).toInteger(0)));
+                     }
+                   });
+  SentMessages sent(*fixture->engine);
+  const QList<std::pair<std::function<void()>, bool>> actions{
+      {[&fixture] { QTest::keyClick(fixture->window.get(), Qt::Key_C, Qt::ControlModifier); }, false},
+      {[&fixture] { QTest::keyClick(fixture->window.get(), Qt::Key_X, Qt::ControlModifier); }, true},
+      {[&fixture] { QVERIFY(fixture->session->carryOut(u"edit.copy"_s)); }, false},
+      {[&fixture] { QVERIFY(fixture->session->carryOut(u"edit.cut"_s)); }, true},
+  };
+  for (const auto &[action, cut] : actions) {
+    QGuiApplication::clipboard()->clear();
+    sent.clear();
+    replyBlobs.clear();
+    action();
+    const QJsonObject copy{{u"type"_s, u"clipboard.copy"_s}, {u"payload"_s, QJsonObject{{u"cut"_s, cut}}}};
+    QCOMPARE(sent.of({u"clipboard.copy"_s}), QList<QJsonObject>{copy});
+    QTRY_COMPARE(replyBlobs.size(), 3);
+    QTRY_COMPARE(QGuiApplication::clipboard()->mimeData()->formats(), QStringList{u"text/plain"_s});
+    QCOMPARE(QGuiApplication::clipboard()->mimeData()->data(u"text/plain"_s), u"copied ✓ 😀"_s.toUtf8());
+    for (const bayan::BlobId blob : replyBlobs) {
+      QVERIFY2(!fixture->engine->blob(blob).has_value(), "a blob of the reply was not released");
+    }
+  }
+  QVERIFY(sent.of({u"input.key"_s}).isEmpty());
+}
+
+void TestCanvas::copyCutAndPasteReachTheEnginesText() {
+  // AC-4 against the real engine: the selection made with Shift and the arrows is copied, cut and pasted as plain text in UTF-8 through
+  // the platform's clipboard, from the keys and from the commands; a copy with nothing selected leaves the clipboard as it was.
+  const auto fixture = openDocument();
+  QVERIFY(fixture);
+  if (!fixture->hasMockDocument()) {
+    QVERIFY2(!mockDocumentRequired(), "the engine has no mock document");
+    QSKIP("Needs the mock document of the real engine (BAYAN_ENGINE=sdk).");
+  }
+  QWindow *window = fixture->window.get();
+  typeText(window, u"hello world"_s);
+  QTRY_COMPARE(editableText(*fixture->session), u"hello world"_s);
+  QGuiApplication::clipboard()->setText(u"before"_s);
+  QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
+  QTest::qWait(100);
+  QCOMPARE(QGuiApplication::clipboard()->text(), u"before"_s);
+  for (int i = 0; i < 5; ++i) {
+    QTest::keyClick(window, Qt::Key_Left, Qt::ShiftModifier);
+  }
+  QTRY_COMPARE(lineState(*fixture->session), (LineState{.text = u"hello world"_s, .anchor = 11, .focus = 6}));
+  QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
+  QTRY_COMPARE(QGuiApplication::clipboard()->text(), u"world"_s);
+  QVERIFY(fixture->session->carryOut(u"edit.cut"_s));
+  QTRY_COMPARE(lineState(*fixture->session), (LineState{.text = u"hello "_s, .anchor = 6, .focus = 6}));
+  QCOMPARE(QGuiApplication::clipboard()->text(), u"world"_s);
+  QTest::keyClick(window, Qt::Key_Home);
+  QTest::keyClick(window, Qt::Key_V, Qt::ControlModifier);
+  QTRY_COMPARE(editableText(*fixture->session), u"worldhello "_s);
+  QGuiApplication::clipboard()->setText(u"→ 😀"_s);
+  QVERIFY(fixture->session->carryOut(u"edit.paste"_s));
+  QTRY_COMPARE(editableText(*fixture->session), u"world→ 😀hello "_s);
 }
 
 void TestCanvas::destroyingTheWindowWhileTilesRenderIsSafe() {

@@ -15,6 +15,8 @@
 #include <QtCore/QJsonObject>
 #include <QtCore/QJsonValue>
 #include <QtGui/QAccessible>
+#include <QtGui/QClipboard>
+#include <QtGui/QGuiApplication>
 #include <QtGui/QInputMethodEvent>
 #include <QtQml/QQmlApplicationEngine>
 #include <QtQml/QQmlContext>
@@ -174,6 +176,19 @@ QList<QQuickItem *> interfaceTexts(QQuickItem *root) {
   return texts;
 }
 
+// The item with this name among the items shown under root, also one that a Repeater made, which is no QObject child of the window.
+QQuickItem *shownItem(QQuickItem *root, const QString &name) {
+  QList<QQuickItem *> pending{root};
+  while (!pending.isEmpty()) {
+    QQuickItem *item = pending.takeLast();
+    if (item->objectName() == name) {
+      return item;
+    }
+    pending.append(item->childItems());
+  }
+  return nullptr;
+}
+
 // Clicks an item in the middle, as the mouse would.
 void click(const Interface &ui, const QQuickItem *item) {
   QTest::mouseClick(ui.window, Qt::LeftButton, Qt::NoModifier, item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint());
@@ -195,6 +210,7 @@ private slots:
   void aCompositionInProgressNeverReachesAFailedEngine();
   void focusOnTheOfferGoesToThePagesWhenTheOfferGoes();
   void anEngineThatDoesNotFitAsksForAnUpdate();
+  void theRibbonCarriesOutTheClipboardCommands();
 };
 
 void TestInterface::initTestCase() {
@@ -524,6 +540,31 @@ void TestInterface::anEngineThatDoesNotFitAsksForAnUpdate() {
     QTest::qWait(100);
     QCOMPARE(ui->engine->lastPostedRequest(), hello); // No second hello, and nothing else.
   }
+}
+
+void TestInterface::theRibbonCarriesOutTheClipboardCommands() {
+  // The ribbon offers the UI manifest's commands with a shell_action that the shell knows, with the engine's labels as plain text, and
+  // carries them out through the platform's clipboard (engine protocol §14.3, §14.5): Paste sends the clipboard's text as input.paste,
+  // Copy and Cut send clipboard.copy. A click does not take the keyboard focus from the document.
+  const auto ui = openInterface();
+  QVERIFY(ui);
+  QStringList sent;
+  ui->engine->setSentObserverForTesting([&sent](const QJsonObject &envelope) { sent.append(envelope.value(u"type"_s).toString()); });
+  QQuickItem *cut = shownItem(ui->window->contentItem(), u"command edit.cut"_s);
+  QQuickItem *copy = shownItem(ui->window->contentItem(), u"command edit.copy"_s);
+  QQuickItem *paste = shownItem(ui->window->contentItem(), u"command edit.paste"_s);
+  QVERIFY(cut != nullptr && copy != nullptr && paste != nullptr);
+  QCOMPARE(accessibleName(cut), u"Cut"_s);
+  QCOMPARE(accessibleName(copy), u"Copy"_s);
+  QCOMPARE(accessibleName(paste), u"Paste"_s);
+  QGuiApplication::clipboard()->setText(u"from the ribbon"_s);
+  click(*ui, paste);
+  QTRY_COMPARE(sent, QStringList{u"input.paste"_s});
+  click(*ui, copy);
+  click(*ui, cut);
+  QTRY_COMPARE(sent, (QStringList{u"input.paste"_s, u"clipboard.copy"_s, u"clipboard.copy"_s}));
+  QVERIFY(ui->canvas->hasActiveFocus());
+  ui->engine->setSentObserverForTesting({});
 }
 
 QTEST_MAIN(TestInterface)

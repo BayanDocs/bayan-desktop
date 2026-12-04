@@ -11,13 +11,16 @@
 // - Overlays: the caret and the selection come from overlay.update and are drawn over the tiles; the caret blinks here, so blinking never
 //   re-renders a page (architecture §8).
 // - Input: keys, pointer events and input-method composition go to the engine as input messages (KeyMapping, ImeTranslator), and the
-//   input method learns the caret's position and the text around it from the engine's overlay and accessibility tree. A key press goes to
-//   the engine as input.key exactly when the UI manifest's key data say so (KeyBindings, engine protocol §14.3), as in the web shell; typed
-//   text goes as input.text, and every other press goes on to Qt and the shell's own interface (keyPressEvent). The keyboard scrolls and
+//   input method learns the caret's position, the selection and the text around them from the engine's overlay and accessibility tree. A
+//   key press goes to the engine as input.key exactly when the UI manifest's key data say so (KeyBindings, engine protocol §14.3), as in
+//   the web shell; typed text goes as input.text; an input method's replacement of text near the caret goes as one input.text with the
+//   range it replaces (§14.4); the clipboard's keys are the shell's, which carries them out through the platform's clipboard
+//   (DocumentSession, §14.5); and every other press goes on to Qt and the shell's own interface (keyPressEvent). The keyboard scrolls and
 //   zooms through the document area and the zoom buttons (DocumentArea.qml and Main.qml, with scrollWithKey, zoomIn and zoomOut), so both
 //   stay keyboard-operable (ADR-0020 §5).
 // - Accessibility: CanvasAccessible presents the engine's accessibility tree to screen readers; the canvas keeps its text (AccessibleText)
-//   and reports changes of the text and the caret.
+//   with its languages, directions and lines, maps the engine's selection into it, finds the character at a point from the engine's
+//   character boxes (characterAt, §14.4), and reports changes of the text, the caret and the selection.
 //
 // The canvas decides nothing about the document: where pages and the caret go, what the pixels are and what a key does are the engine's.
 
@@ -160,14 +163,16 @@ public:
   [[nodiscard]] const AccessibleText &accessibleText() const { return accessibleText_; }
   // The accessibility caret as an offset of accessibleText(), or 0 if the engine reported none.
   [[nodiscard]] int accessibleCursorPosition() const;
+  // The engine's selection as anchors and foci in accessibleText()'s offsets: its ranges whose two ends lie in that text (engine protocol
+  // §14.7 item 2); empty when nothing is selected.
+  [[nodiscard]] const std::vector<AccessibleText::Selection> &accessibleSelections() const { return accessibleSelections_; }
+  // The character at a point of the canvas, as an offset of accessibleText(), or -1 if no character's box holds it. Found in the
+  // accessibility tree's character boxes, which the engine sends for interfaces that must answer at once, such as Qt's offsetAtPoint
+  // (engine protocol §14.4); the point is converted into the page's coordinates as the engine converts query.hit's.
+  [[nodiscard]] int characterAt(QPointF itemPoint) const;
   // Set when an accessibility interface for the canvas exists, which means a screen reader or a test is looking; until then the canvas
   // does not spend time reporting text changes.
   void setAccessibleInterfaceActive(bool active) { accessibleInterfaceActive_ = active; }
-  // Deletes text next to the caret, counted in UTF-16 code units, with Backspace and Delete keys: the engine at the pinned core has no
-  // message that deletes a range yet (engine protocol §14.4 adds one: CORE-014, DESK-005), so input methods and accessibility edits that
-  // replace text use this (see ImeTranslator). Deletes no more than the editable
-  // text at the caret holds, and nothing without one.
-  void deleteAroundCaret(int unitsBefore, int unitsAfter);
 
   // Settings and figures for the benchmark and the tests.
   void setTileSize(int devicePixels);
@@ -215,10 +220,13 @@ protected:
 private:
   using Clock = std::chrono::steady_clock;
 
-  // The text and caret offset the input method sees.
+  // The editable text the input method sees: its node, its text, and the caret and the selection's anchor in it (equal when nothing is
+  // selected).
   struct EditContext {
+    quint64 node = 0;
     QString text{};
     int cursor = 0;
+    int anchor = 0;
   };
 
   void onPagesChanged();
@@ -243,9 +251,16 @@ private:
   void restartCaretBlink();
   void updateInputMethod(Qt::InputMethodQueries queries) const;
   [[nodiscard]] std::optional<EditContext> editContext() const;
+  // Where the selection's anchor of an edit context lies, in the canvas's coordinates: the left edge of its character's box.
+  [[nodiscard]] std::optional<QRectF> anchorItemRect(const EditContext &context) const;
+  // The shell action (copy, cut or paste) that a key press asks for: the platform's clipboard keys, or a binding of a command of the UI
+  // manifest with shell_action (engine protocol §14.3, §14.5); empty for any other press.
+  [[nodiscard]] QString shellActionOf(const QKeyEvent &event, const protocol::KeyInput &press) const;
   void pointerPressed(QMouseEvent *event);
   void sendPointer(protocol::PointerKind kind, const QMouseEvent &event);
-  void performImeAction(const ImeAction &action);
+  // Sends an input-method action. context is the text the input method sees, which the action changes as the engine will, so that the next
+  // action of the same event, and a composition that starts, see the text that it leaves.
+  void performImeAction(const ImeAction &action, std::optional<EditContext> &context);
   // Commits an unfinished composition, for example when the canvas loses focus or the user clicks.
   void finishComposition();
   // What updatePolish works out for a frame, step by step (defined in documentcanvas.cpp).
@@ -313,6 +328,7 @@ private:
   std::optional<EditContext> compositionContext_;
   AccessibleText accessibleText_;
   int accessibleCursor_ = 0;
+  std::vector<AccessibleText::Selection> accessibleSelections_;
   bool accessibleInterfaceActive_ = false;
 
   // Pointer state: the buttons the engine was told about, and the click count.

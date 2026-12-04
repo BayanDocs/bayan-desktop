@@ -34,13 +34,21 @@
 //   after which the engine has stopped. The stub counts nothing: the real engine's binding counts the restarts (§14.2), and a test gives
 //   the stub the values that the binding would give. A failure after the list is used up carries null, as when the allowance is used up;
 // - "engine_version": a string that welcome reports as the engine's version instead of the stub's own, so that tests can hand the shell
-//   an engine string with markup in it (bayan_version() still returns the stub's own version).
+//   an engine string with markup in it (bayan_version() still returns the stub's own version);
+// - "clipboard_formats": the list of strings that welcome reports as the clipboard formats that the engine reads and writes, instead of
+//   ["text/plain"], the real engine's (engine protocol §14.5), so that tests can show which formats the shell exchanges;
+// - "clipboard_copy": the items of every reply to clipboard.copy, as [{ "mime": …, "text": … }], each text as a blob of its UTF-8 bytes,
+//   so that tests can show what the shell writes to the platform's clipboard; without it the reply holds none, as for a document in which
+//   nothing is selected; or "ignore", which leaves clipboard.copy unanswered, so that a test can answer it itself.
 // Anything else in "test", or a value of the wrong type, makes bayan_engine_new fail, as the real engine's configuration does.
 //
-// It understands only what the shell needs to show a page: the hello/welcome handshake, ui.manifest, doc.open (always opens the test page),
-// view.set (answered with the events engine protocol §6.2 lists: view.pages, render.invalidate when the revision rose, view.layout.progress
-// and overlay.update), doc.close and diag.panic. Everything else, input and accessibility included, is answered with an
-// "unsupported_message" error: the real engine from bayan-core (BAYAN_ENGINE=sdk) is the one to test those against.
+// It understands only what the shell needs to show a page and use the clipboard: the hello/welcome handshake, ui.manifest, doc.open
+// (always opens the test page), view.set (answered with the events engine protocol §6.2 lists: view.pages, render.invalidate when the
+// revision rose, view.layout.progress and overlay.update), doc.close, diag.panic, and input.paste and clipboard.copy (§14.5), which the
+// test page, with no text to paste into or copy, answers as the real engine answers them for a document without a selection: input.paste
+// reads the first item of the first format it lists, refusing blob 0 and blobs that do not exist as the real engine does, and changes
+// nothing. Everything else, the rest of input and accessibility included, is answered with an "unsupported_message" error: the real engine
+// from bayan-core (BAYAN_ENGINE=sdk) is the one to test those against.
 
 #include "bayan_ffi.h"
 
@@ -328,6 +336,10 @@ struct BayanEngine {
   std::vector<QJsonValue> restarts;
   std::size_t restartsUsed = 0;
   QString engineVersion = QString::fromLatin1(kStubVersion);
+  // The clipboard formats of welcome, and the items of every reply to clipboard.copy (the test switches of the same names).
+  QJsonArray clipboardFormats{u"text/plain"_s};
+  QJsonArray clipboardCopy;
+  bool ignoreClipboardCopy = false;
   qint64 nextSequence = 1;
 
   std::thread thread;
@@ -339,7 +351,11 @@ struct BayanEngine {
   void handleManifest(qint64 id);
   void handleOpen(qint64 id, const QJsonObject &payload);
   void handleViewSet(qint64 id, const QJsonObject &payload);
+  void handlePaste(qint64 id, const QJsonObject &payload);
+  void handleCopy(qint64 id, const QJsonObject &payload);
   void handlePanic(qint64 id);
+  // Stores bytes as a blob that the engine created, which belongs to the shell; 0 if it cannot be stored.
+  [[nodiscard]] BayanBlobId putEngineBlob(const QByteArray &bytes);
   [[nodiscard]] TileResult renderTile(const QByteArray &requestBytes, std::uint32_t width, std::uint32_t height) const;
   void send(const QJsonObject &message);
   void reply(qint64 id, const QString &type, const QJsonObject &payload);
@@ -481,11 +497,15 @@ void BayanEngine::handleMessage(qint64 id, const QString &type, const QJsonObjec
     handleManifest(id);
   } else if (type == u"doc.open"_s) {
     handleOpen(id, payload);
-  } else if (type == u"view.set"_s || type == u"doc.close"_s) {
+  } else if (type == u"view.set"_s || type == u"doc.close"_s || type == u"input.paste"_s || type == u"clipboard.copy"_s) {
     if (!documentOpen || payload.value(u"doc_id"_s).toInteger(0) != kDocumentId) {
       fail(id, errorObject(u"not_found"_s, QJsonObject{{u"what"_s, u"document"_s}}));
     } else if (type == u"view.set"_s) {
       handleViewSet(id, payload);
+    } else if (type == u"input.paste"_s) {
+      handlePaste(id, payload);
+    } else if (type == u"clipboard.copy"_s) {
+      handleCopy(id, payload);
     } else {
       documentOpen = false;
       reply(id, {}, {});
@@ -520,6 +540,7 @@ void BayanEngine::handleHello(qint64 id, const QJsonObject &payload) {
             {u"engine_version"_s, engineVersion},
             {u"layout_epoch"_s, 0},
             {u"features"_s, QJsonArray{u"stub"_s}},
+            {u"clipboard_formats"_s, clipboardFormats},
         });
 }
 
@@ -620,6 +641,73 @@ void BayanEngine::handleViewSet(qint64 id, const QJsonObject &payload) {
                                  {u"remote"_s, QJsonArray{}},
                                  {u"highlights"_s, QJsonArray{}},
                              });
+}
+
+void BayanEngine::handlePaste(qint64 id, const QJsonObject &payload) {
+  const QJsonValue items = payload.value(u"items"_s);
+  if (!items.isArray() || !std::ranges::all_of(items.toArray(), [](const QJsonValue &item) {
+        return item.isObject() && item.toObject().value(u"mime"_s).isString() && item.toObject().value(u"blob"_s).isDouble();
+      })) {
+    fail(id, errorObject(u"invalid_request"_s, typeArgs(u"input.paste"_s)));
+    return;
+  }
+  // Like the real engine, the stub reads only the first item of the first format it lists that the items hold (engine protocol §14.5),
+  // and skips every other item; the test page has no text, so nothing changes.
+  const QJsonArray list = items.toArray();
+  for (const auto &format : clipboardFormats) {
+    const QJsonValue wanted(format);
+    const auto item =
+        std::ranges::find_if(list, [&wanted](const QJsonValue &value) { return value.toObject().value(u"mime"_s) == wanted; });
+    if (item == list.end()) {
+      continue;
+    }
+    const auto blob = static_cast<BayanBlobId>((*item).toObject().value(u"blob"_s).toInteger(0));
+    if (blob == 0) {
+      fail(id, errorObject(u"limit_exceeded"_s, QJsonObject{{u"limit"_s, u"blob"_s}}));
+      return;
+    }
+    if (!blobExists(blob)) {
+      fail(id, errorObject(u"not_found"_s, QJsonObject{{u"what"_s, u"blob"_s}}));
+      return;
+    }
+    break;
+  }
+  reply(id, {}, {});
+}
+
+void BayanEngine::handleCopy(qint64 id, const QJsonObject &payload) {
+  if (ignoreClipboardCopy) {
+    return;
+  }
+  if (const QJsonValue cut = payload.value(u"cut"_s); !cut.isUndefined() && !cut.isBool()) {
+    fail(id, errorObject(u"invalid_request"_s, typeArgs(u"clipboard.copy"_s)));
+    return;
+  }
+  // The items of the test switch, each as a blob that belongs to the shell. Without an identifier there is no reply, so no blob is kept
+  // (engine protocol §4); with nothing selected, as on the test page, there are none.
+  QJsonArray items;
+  if (id > 0) {
+    for (const auto &value : clipboardCopy) {
+      const QJsonObject item = value.toObject();
+      const BayanBlobId blob = putEngineBlob(item.value(u"text"_s).toString().toUtf8());
+      if (blob == 0) {
+        fail(id, errorObject(u"limit_exceeded"_s, QJsonObject{{u"limit"_s, u"blobs"_s}}));
+        return;
+      }
+      items.append(QJsonObject{{u"mime"_s, item.value(u"mime"_s)}, {u"blob"_s, static_cast<qint64>(blob)}});
+    }
+  }
+  reply(id, {}, QJsonObject{{u"items"_s, items}});
+}
+
+BayanBlobId BayanEngine::putEngineBlob(const QByteArray &bytes) {
+  const std::scoped_lock lock(blobMutex);
+  if (std::cmp_greater(bytes.size(), kMaxBlobBytes) || blobs.size() >= kMaxBlobCount) {
+    return 0;
+  }
+  const BayanBlobId blob = nextBlob++;
+  blobs.emplace(blob, std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
+  return blob;
 }
 
 void BayanEngine::handlePanic(qint64 id) {
@@ -755,6 +843,17 @@ bool configureTestSwitches(BayanEngine &engine, const QJsonValue &value) {
     } else if (key == u"engine_version"_s) {
       read = setting.isString();
       engine.engineVersion = setting.toString();
+    } else if (key == u"clipboard_formats"_s) {
+      read = setting.isArray() && std::ranges::all_of(setting.toArray(), [](const QJsonValue &format) { return format.isString(); });
+      engine.clipboardFormats = setting.toArray();
+    } else if (key == u"clipboard_copy"_s && setting.isString()) {
+      read = readMode(setting, {{u"ignore", true}}, engine.ignoreClipboardCopy);
+    } else if (key == u"clipboard_copy"_s) {
+      read = setting.isArray() && std::ranges::all_of(setting.toArray(), [](const QJsonValue &item) {
+               const QJsonObject object = item.toObject();
+               return item.isObject() && object.size() == 2 && object.value(u"mime"_s).isString() && object.value(u"text"_s).isString();
+             });
+      engine.clipboardCopy = setting.toArray();
     }
     if (!read) {
       return false;

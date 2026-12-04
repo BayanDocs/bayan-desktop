@@ -125,6 +125,124 @@ std::optional<std::vector<CharBox>> charBoxes(const QJsonValue &value, const QSt
   return result;
 }
 
+// Whether an offset of a text lies between two characters, not between the two code units of a surrogate pair (§7).
+bool isBoundary(const QString &text, int offset) {
+  return offset <= 0 || offset >= text.size() || !(text.at(offset).isLowSurrogate() && text.at(offset - 1).isHighSurrogate());
+}
+
+// A text direction, "ltr" or "rtl" (§14.7 item 2).
+std::optional<TextDirection> direction(const QJsonValue &value) {
+  if (value == QJsonValue(u"ltr"_s)) {
+    return TextDirection::Ltr;
+  }
+  if (value == QJsonValue(u"rtl"_s)) {
+    return TextDirection::Rtl;
+  }
+  return std::nullopt;
+}
+
+// An optional language field (lang): absent and null leave target empty; anything but a language tag is malformed.
+bool readLanguage(const QJsonObject &object, QString &target) {
+  const QJsonValue field = object.value(u"lang"_s);
+  if (field.isUndefined() || field.isNull()) {
+    return true;
+  }
+  if (!field.isString() || !isLanguageTag(field.toString())) {
+    return false;
+  }
+  target = field.toString();
+  return true;
+}
+
+// An optional direction field (dir): absent and null leave target empty; anything but "ltr" and "rtl" is malformed.
+bool readDirection(const QJsonObject &object, std::optional<TextDirection> &target) {
+  const QJsonValue field = object.value(u"dir"_s);
+  if (field.isUndefined() || field.isNull()) {
+    return true;
+  }
+  target = direction(field);
+  return target.has_value();
+}
+
+// The runs of a node's text (§14.7 item 2): in order, without overlapping, none empty, each end between characters, and each with a
+// language, a direction or both.
+std::optional<std::vector<TextRun>> textRuns(const QJsonValue &value, const QString &text) {
+  if (!value.isArray() || value.toArray().size() > text.size()) {
+    return std::nullopt;
+  }
+  std::vector<TextRun> runs;
+  int previousEnd = 0;
+  for (const auto &entry : value.toArray()) {
+    const QJsonObject object = entry.toObject();
+    TextRun run;
+    const auto start = smallInteger(object.value(u"start"_s), previousEnd, static_cast<int>(text.size()));
+    const auto end = smallInteger(object.value(u"end"_s), 0, static_cast<int>(text.size()));
+    if (!entry.isObject() || !start || !end || *start >= *end || !isBoundary(text, *start) || !isBoundary(text, *end) ||
+        !readLanguage(object, run.lang) || !readDirection(object, run.dir) || (run.lang.isEmpty() && !run.dir)) {
+      return std::nullopt;
+    }
+    run.start = *start;
+    run.end = *end;
+    previousEnd = *end;
+    runs.push_back(std::move(run));
+  }
+  return runs;
+}
+
+// The offsets at which the lines of a node's text start (§14.7 item 2): 0 first, then increasing, within the text and between characters.
+// A text that ends a line (the level-64 node of §14.7 item 1 that an empty text was appended to) has a line starting at its end.
+std::optional<std::vector<int>> lineStarts(const QJsonValue &value, const QString &text) {
+  if (!value.isArray() || value.toArray().isEmpty() || value.toArray().size() > text.size() + 1) {
+    return std::nullopt;
+  }
+  std::vector<int> starts;
+  starts.reserve(static_cast<std::size_t>(value.toArray().size()));
+  for (const auto &entry : value.toArray()) {
+    const int minimum = starts.empty() ? 0 : starts.back() + 1;
+    const int maximum = starts.empty() ? 0 : static_cast<int>(text.size());
+    const auto start = smallInteger(entry, minimum, maximum);
+    if (!start || !isBoundary(text, *start)) {
+      return std::nullopt;
+    }
+    starts.push_back(*start);
+  }
+  return starts;
+}
+
+// A text position (§14.4): an object with a node identifier from 1 to 2^53 - 1 and an offset that fits an int.
+std::optional<TextPosition> textPosition(const QJsonValue &value) {
+  const QJsonObject object = value.toObject();
+  const auto nodeId = integer(object.value(u"node"_s), 1, kMaxExactInteger);
+  const auto offset = smallInteger(object.value(u"offset"_s), 0, std::numeric_limits<int>::max());
+  if (!value.isObject() || !nodeId || !offset) {
+    return std::nullopt;
+  }
+  return TextPosition{.node = static_cast<quint64>(*nodeId), .offset = *offset};
+}
+
+// A node's language, direction, runs and lines (§14.7 item 2), where it gives them; null counts as absent. Runs and lines describe the
+// node's own text, so a node without text has none. Returns false if one of them is malformed.
+bool readTextContent(const QJsonObject &object, AccessibleNode &node) {
+  if (!readLanguage(object, node.lang) || !readDirection(object, node.dir)) {
+    return false;
+  }
+  if (const QJsonValue runs = object.value(u"runs"_s); !runs.isUndefined() && !runs.isNull()) {
+    auto parsed = node.hasText ? textRuns(runs, node.text) : std::nullopt;
+    if (!parsed) {
+      return false;
+    }
+    node.runs = std::move(*parsed);
+  }
+  if (const QJsonValue lines = object.value(u"line_starts"_s); !lines.isUndefined() && !lines.isNull()) {
+    auto parsed = node.hasText ? lineStarts(lines, node.text) : std::nullopt;
+    if (!parsed) {
+      return false;
+    }
+    node.lineStarts = std::move(*parsed);
+  }
+  return true;
+}
+
 // A node still to be read while parsing a tree, and how deep it sits (the root is at depth 1).
 struct PendingNode {
   QJsonValue value;
@@ -324,6 +442,9 @@ std::optional<AccessibleNode> nodeFields(const QJsonObject &object, int pageCoun
     }
     result.chars = std::move(*boxes);
   }
+  if (!readTextContent(object, result)) {
+    return std::nullopt;
+  }
   return result;
 }
 
@@ -469,14 +590,52 @@ std::optional<Welcome> parseWelcome(const QJsonObject &payload) {
   if (!version || !isEngineVersion(engineVersion) || !epoch || !features.isArray()) {
     return std::nullopt;
   }
-  Welcome welcome{.protocolVersion = *version, .engineVersion = engineVersion.toString(), .layoutEpoch = *epoch, .features = {}};
+  Welcome welcome{
+      .protocolVersion = *version,
+      .engineVersion = engineVersion.toString(),
+      .layoutEpoch = *epoch,
+      .features = {},
+      .clipboardFormats = {},
+  };
   for (const auto &feature : features.toArray()) {
     if (!feature.isString()) {
       return std::nullopt;
     }
     welcome.features.append(feature.toString());
   }
+  // An engine of v1 before CORE-014 sends no clipboard formats, and null counts the same: it reads and writes none (§14.7).
+  if (const QJsonValue formats = payload.value(u"clipboard_formats"_s); !formats.isUndefined() && !formats.isNull()) {
+    if (!formats.isArray()) {
+      return std::nullopt;
+    }
+    for (const auto &format : formats.toArray()) {
+      if (!format.isString()) {
+        return std::nullopt;
+      }
+      welcome.clipboardFormats.append(format.toString());
+    }
+  }
   return welcome;
+}
+
+bool isLanguageTag(const QString &tag) {
+  qsizetype subtag = 0;
+  for (const QChar character : tag) {
+    const char16_t unit = character.unicode();
+    if (unit == u'-') {
+      if (subtag == 0) {
+        return false;
+      }
+      subtag = 0;
+    } else if ((unit >= u'a' && unit <= u'z') || (unit >= u'A' && unit <= u'Z') || (unit >= u'0' && unit <= u'9')) {
+      if (++subtag > 8) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  return subtag > 0;
 }
 
 std::optional<quint64> parseRevision(const QJsonValue &value) {
@@ -754,13 +913,66 @@ std::optional<std::optional<AccessibleCaret>> parseAccessibleCaret(const QJsonVa
   if (value.isNull()) {
     return std::optional<AccessibleCaret>();
   }
-  const QJsonObject object = value.toObject();
-  const auto nodeId = integer(object.value(u"node"_s), 1, kMaxExactInteger);
-  const auto offset = smallInteger(object.value(u"offset"_s), 0, std::numeric_limits<int>::max());
-  if (!value.isObject() || !nodeId || !offset) {
+  const std::optional<AccessibleCaret> caret = textPosition(value);
+  if (!caret) {
     return std::nullopt;
   }
-  return std::optional<AccessibleCaret>(AccessibleCaret{.node = static_cast<quint64>(*nodeId), .offset = *offset});
+  return std::make_optional(caret);
+}
+
+std::optional<std::vector<TextSelection>> parseSelection(const QJsonValue &value) {
+  if (value.isUndefined() || value.isNull()) {
+    return std::vector<TextSelection>{};
+  }
+  if (!value.isArray()) {
+    return std::nullopt;
+  }
+  std::vector<TextSelection> selection;
+  for (const auto &entry : value.toArray()) {
+    const QJsonObject object = entry.toObject();
+    const auto anchor = textPosition(object.value(u"anchor"_s));
+    const auto focus = textPosition(object.value(u"focus"_s));
+    if (!entry.isObject() || !anchor || !focus) {
+      return std::nullopt;
+    }
+    selection.push_back(TextSelection{.anchor = *anchor, .focus = *focus});
+  }
+  return selection;
+}
+
+std::optional<std::optional<Hit>> parseHitReply(const QJsonObject &payload) {
+  const QJsonValue hit = payload.value(u"hit"_s);
+  if (hit.isNull()) {
+    return std::optional<Hit>();
+  }
+  const QJsonObject object = hit.toObject();
+  const auto node = integer(object.value(u"node"_s), 1, kMaxExactInteger);
+  const auto caret = smallInteger(object.value(u"caret"_s), 0, std::numeric_limits<int>::max());
+  // The character is required, and null when the point lies on no character's box.
+  const QJsonValue characterValue = object.value(u"character"_s);
+  const auto character = smallInteger(characterValue, 0, std::numeric_limits<int>::max());
+  if (!hit.isObject() || !node || !caret || (!characterValue.isNull() && !character)) {
+    return std::nullopt;
+  }
+  return std::optional<Hit>(Hit{.node = static_cast<quint64>(*node), .caret = *caret, .character = character});
+}
+
+std::optional<std::vector<ClipboardItem>> parseClipboardItems(const QJsonObject &payload) {
+  const QJsonValue items = payload.value(u"items"_s);
+  if (!items.isArray()) {
+    return std::nullopt;
+  }
+  std::vector<ClipboardItem> result;
+  for (const auto &entry : items.toArray()) {
+    const QJsonObject object = entry.toObject();
+    const QJsonValue mime = object.value(u"mime"_s);
+    const auto blob = integer(object.value(u"blob"_s), 0, kMaxExactInteger);
+    if (!entry.isObject() || !mime.isString() || !blob) {
+      return std::nullopt;
+    }
+    result.push_back(ClipboardItem{.mime = mime.toString(), .blob = static_cast<quint64>(*blob)});
+  }
+  return result;
 }
 
 QJsonObject toJson(const Modifiers &modifiers) {
@@ -797,5 +1009,24 @@ QJsonObject compositionPayload(CompositionPhase phase, const QString &text, int 
   }
   return payload;
 }
+
+QJsonObject toJson(const TextPosition &position) {
+  return QJsonObject{{u"node"_s, static_cast<qint64>(position.node)}, {u"offset"_s, position.offset}};
+}
+
+QJsonObject textPayload(const QString &text, const std::optional<TextReplace> &replace) {
+  QJsonObject payload{{u"text"_s, text}};
+  if (replace) {
+    payload.insert(u"replace"_s,
+                   QJsonObject{{u"node"_s, static_cast<qint64>(replace->node)}, {u"start"_s, replace->start}, {u"end"_s, replace->end}});
+  }
+  return payload;
+}
+
+QJsonObject selectPayload(const TextPosition &anchor, const TextPosition &focus) {
+  return QJsonObject{{u"anchor"_s, toJson(anchor)}, {u"focus"_s, toJson(focus)}};
+}
+
+QJsonObject hitPayload(QPointF viewPoint) { return QJsonObject{{u"x"_s, viewPoint.x()}, {u"y"_s, viewPoint.y()}}; }
 
 } // namespace bayan::protocol

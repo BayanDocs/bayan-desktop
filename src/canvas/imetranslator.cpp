@@ -39,6 +39,17 @@ std::pair<int, int> ImeTranslator::selectionOf(const QString &preedit, const QLi
   return {length, length};
 }
 
+std::pair<int, int> ImeTranslator::rangeFromCaret(const QString &text, int caret, qint64 from, qint64 length) {
+  const auto size = static_cast<qint64>(text.size());
+  // In 64 bits, so that no sum of Qt's ints can overflow.
+  const qint64 start = std::clamp(qint64{caret} + from, qint64{0}, size);
+  const qint64 end = std::clamp(qint64{caret} + from + std::max<qint64>(length, 0), start, size);
+  const auto splits = [&text](qint64 offset) {
+    return offset > 0 && offset < text.size() && text.at(offset).isLowSurrogate() && text.at(offset - 1).isHighSurrogate();
+  };
+  return {static_cast<int>(splits(start) ? start - 1 : start), static_cast<int>(splits(end) ? end + 1 : end)};
+}
+
 std::vector<ImeAction> ImeTranslator::translate(const QInputMethodEvent &event) {
   std::vector<ImeAction> actions;
   const QString &preedit = event.preeditString();
@@ -46,26 +57,16 @@ std::vector<ImeAction> ImeTranslator::translate(const QInputMethodEvent &event) 
   const int replaceFrom = event.replacementStart();
   const int replaceLength = event.replacementLength();
 
-  // Text around the caret to replace. Qt counts from the caret (negative: before it). A range that starts after the caret cannot be
-  // reached with Backspace and Delete alone, and the engine at the pinned core cannot take it yet (engine protocol §14.4 adds it: CORE-014,
-  // DESK-005), so it is left out (the DESK-002 report lists the gap).
-  if (replaceLength > 0 && replaceFrom <= 0) {
+  // Text near the caret that the commit string replaces, or that is deleted when it is empty, or a place away from the caret where it is
+  // inserted. Qt counts from the caret (negative: before it) in the text the input method sees, without the composition, so an active
+  // composition ends first.
+  if (replaceLength > 0 || (replaceFrom != 0 && !commit.isEmpty())) {
     if (composing_) {
       actions.push_back({.kind = ImeAction::Kind::End});
       reset();
     }
-    // Widened before negating: -replaceFrom does not fit an int when replaceFrom is its smallest value.
-    const auto before = static_cast<int>(std::min<qint64>(replaceLength, -static_cast<qint64>(replaceFrom)));
-    const int after = replaceLength - before;
-    if (before > 0) {
-      actions.push_back({.kind = ImeAction::Kind::DeleteBefore, .length = before});
-    }
-    if (after > 0) {
-      actions.push_back({.kind = ImeAction::Kind::DeleteAfter, .length = after});
-    }
-  }
-
-  if (!commit.isEmpty()) {
+    actions.push_back({.kind = ImeAction::Kind::Replace, .text = commit, .replaceFrom = replaceFrom, .length = std::max(replaceLength, 0)});
+  } else if (!commit.isEmpty()) {
     // input.text replaces an active composition and ends it (§6.5).
     actions.push_back({.kind = ImeAction::Kind::Commit, .text = commit});
     reset();

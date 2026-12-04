@@ -101,10 +101,11 @@ namespace bayan {
 char *toString(const std::vector<ImeAction> &actions) {
   QString text;
   for (const ImeAction &action : actions) {
-    text += u"[%1 \"%2\" %3-%4 %5] "_s.arg(static_cast<int>(action.kind))
+    text += u"[%1 \"%2\" %3-%4 from %5 length %6] "_s.arg(static_cast<int>(action.kind))
                 .arg(action.text)
                 .arg(action.selectionStart)
                 .arg(action.selectionEnd)
+                .arg(action.replaceFrom)
                 .arg(action.length);
   }
   return qstrdup(text.toUtf8().constData());
@@ -132,8 +133,9 @@ private slots:
   void koreanCommitsAndStartsTheNextSyllableInOneEvent();
   void escapeCancelsTheComposition();
   void accentMenuReplacesTheCharacterBeforeTheCaret();
-  void deleteSurroundingTextBecomesDeletions();
+  void deleteSurroundingTextBecomesOneReplacement();
   void replacingDuringACompositionEndsItFirst();
+  void rangesFromTheCaretStayInTheTextAndKeepCharactersWhole();
   void selectionNeverSplitsASurrogatePair();
 };
 
@@ -469,6 +471,13 @@ void TestInput::reservedKeysAndShellActionsStayWithTheShell() {
   QCOMPARE(bindings.labels(u"later.zoom"_s), QStringList());
   QCOMPARE(bindings.labels(u"no.such.command"_s), QStringList());
   QVERIFY(KeyBindings::knowsShellAction(u"paste"_s) && !KeyBindings::knowsShellAction(u"zoom_in"_s));
+  // The shell carries out the keys of the commands whose shell_action it knows (engine protocol §14.3, §14.5); the keys of one it does not
+  // know, other keys and keys during a composition ask for nothing.
+  QCOMPARE(bindings.shellActionOf(keyPress(u"c"_s, u"KeyC"_s, ctrl)), std::optional<QString>(u"copy"_s));
+  QCOMPARE(bindings.shellActionOf(keyPress(u"="_s, u"Equal"_s, ctrl)), std::nullopt);
+  QCOMPARE(bindings.shellActionOf(keyPress(u"b"_s, u"KeyB"_s, ctrl)), std::nullopt);
+  QCOMPARE(bindings.shellActionOf(keyPress(u"c"_s, u"KeyC"_s)), std::nullopt);
+  QCOMPARE(bindings.shellActionOf(keyPress(u"c"_s, u"KeyC"_s, ctrl, true)), std::nullopt);
 }
 
 void TestInput::japaneseOnWindowsConvertsAClause() {
@@ -537,37 +546,59 @@ void TestInput::escapeCancelsTheComposition() {
 
 void TestInput::accentMenuReplacesTheCharacterBeforeTheCaret() {
   ImeTranslator ime;
-  // macOS: hold "e" (already typed), choose "é" in the accent menu.
+  // macOS: hold "e" (already typed), choose "é" in the accent menu: one replacement of the code unit before the caret, never a key.
   const auto actions = translateCommit(ime, u"é"_s, -1, 1);
-  QCOMPARE(actions, (std::vector<ImeAction>{{.kind = Kind::DeleteBefore, .length = 1}, {.kind = Kind::Commit, .text = u"é"_s}}));
+  QCOMPARE(actions, (std::vector<ImeAction>{{.kind = Kind::Replace, .text = u"é"_s, .replaceFrom = -1, .length = 1}}));
 }
 
-void TestInput::deleteSurroundingTextBecomesDeletions() {
+void TestInput::deleteSurroundingTextBecomesOneReplacement() {
   ImeTranslator ime;
-  // IBus's delete-surrounding-text across the caret: two code units before it and one after.
-  QCOMPARE(translateCommit(ime, QString(), -2, 3),
-           (std::vector<ImeAction>{{.kind = Kind::DeleteBefore, .length = 2}, {.kind = Kind::DeleteAfter, .length = 1}}));
-  // Only after the caret.
-  QCOMPARE(translateCommit(ime, QString(), 0, 2), (std::vector<ImeAction>{{.kind = Kind::DeleteAfter, .length = 2}}));
-  // A range that starts after the caret cannot be sent to the engine at the pinned core and is left out; the commit still happens.
-  QCOMPARE(translateCommit(ime, u"x"_s, 1, 1), (std::vector<ImeAction>{{.kind = Kind::Commit, .text = u"x"_s}}));
-  // The input method decides the numbers: the extremes of int pass through without overflowing (the canvas deletes only the text there
-  // is).
+  // IBus's delete-surrounding-text across the caret, two code units before it and one after: one replacement with no text, a deletion.
+  QCOMPARE(translateCommit(ime, QString(), -2, 3), (std::vector<ImeAction>{{.kind = Kind::Replace, .replaceFrom = -2, .length = 3}}));
+  // Only after the caret, and a range that starts after it.
+  QCOMPARE(translateCommit(ime, QString(), 0, 2), (std::vector<ImeAction>{{.kind = Kind::Replace, .replaceFrom = 0, .length = 2}}));
+  QCOMPARE(translateCommit(ime, u"x"_s, 1, 1),
+           (std::vector<ImeAction>{{.kind = Kind::Replace, .text = u"x"_s, .replaceFrom = 1, .length = 1}}));
+  // An insertion away from the caret is a replacement of nothing there; at the caret it is plain committed text.
+  QCOMPARE(translateCommit(ime, u"x"_s, -3, 0),
+           (std::vector<ImeAction>{{.kind = Kind::Replace, .text = u"x"_s, .replaceFrom = -3, .length = 0}}));
+  QCOMPARE(translateCommit(ime, u"x"_s, 0, 0), (std::vector<ImeAction>{{.kind = Kind::Commit, .text = u"x"_s}}));
+  // A range that replaces nothing with nothing is nothing.
+  QVERIFY(translateCommit(ime, QString(), 2, 0).empty());
+  // The input method decides the numbers: the extremes of int pass through unchanged (rangeFromCaret limits them to the text).
   constexpr int kMin = std::numeric_limits<int>::min();
   constexpr int kMax = std::numeric_limits<int>::max();
-  QCOMPARE(translateCommit(ime, QString(), kMin, 3), (std::vector<ImeAction>{{.kind = Kind::DeleteBefore, .length = 3}}));
-  QCOMPARE(translateCommit(ime, QString(), kMin, kMax), (std::vector<ImeAction>{{.kind = Kind::DeleteBefore, .length = kMax}}));
-  QCOMPARE(translateCommit(ime, QString(), -1, kMax),
-           (std::vector<ImeAction>{{.kind = Kind::DeleteBefore, .length = 1}, {.kind = Kind::DeleteAfter, .length = kMax - 1}}));
+  QCOMPARE(translateCommit(ime, QString(), kMin, kMax),
+           (std::vector<ImeAction>{{.kind = Kind::Replace, .replaceFrom = kMin, .length = kMax}}));
+  QCOMPARE(translateCommit(ime, QString(), 3, -5), (std::vector<ImeAction>{}));
 }
 
 void TestInput::replacingDuringACompositionEndsItFirst() {
   ImeTranslator ime;
   (void)ime.translate(preedit(u"e"_s, {underline(0, 1), cursor(1)}));
   const auto actions = translateCommit(ime, u"é"_s, -1, 1);
-  QCOMPARE(actions, (std::vector<ImeAction>{
-                        {.kind = Kind::End}, {.kind = Kind::DeleteBefore, .length = 1}, {.kind = Kind::Commit, .text = u"é"_s}}));
+  QCOMPARE(actions, (std::vector<ImeAction>{{.kind = Kind::End}, {.kind = Kind::Replace, .text = u"é"_s, .replaceFrom = -1, .length = 1}}));
   QVERIFY(!ime.composing());
+}
+
+void TestInput::rangesFromTheCaretStayInTheTextAndKeepCharactersWhole() {
+  // "ab😀cd" with the caret at 4, after the emoji, which is the code units 2 and 3 (engine protocol §14.4: start = caret + from).
+  const QString text = u"ab😀cd"_s;
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, -2, 2), std::pair(2, 4));
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, 0, 1), std::pair(4, 5));
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, 1, 0), std::pair(5, 5));
+  // An end inside the emoji widens the range to the whole character.
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, -1, 1), std::pair(2, 4));
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 1, 1, 2), std::pair(2, 4));
+  // Ranges beyond either end stop there; the sums never overflow, however large the numbers. From the smallest int, the largest one ends
+  // one code unit before the caret, inside the emoji, so the range takes the whole emoji.
+  constexpr int kMin = std::numeric_limits<int>::min();
+  constexpr int kMax = std::numeric_limits<int>::max();
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, -1'000'000, 2'000'000), std::pair(0, 6));
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, kMin, kMax), std::pair(0, 4));
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, kMax, kMax), std::pair(6, 6));
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, -9, 3), std::pair(0, 0));
+  QCOMPARE(ImeTranslator::rangeFromCaret(text, 4, 1, -7), std::pair(5, 5));
 }
 
 void TestInput::selectionNeverSplitsASurrogatePair() {

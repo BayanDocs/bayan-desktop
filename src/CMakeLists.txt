@@ -23,6 +23,8 @@ qt_add_qml_module(bayan_shell
     a11y/accessibletext.h
     a11y/canvasaccessible.cpp
     a11y/canvasaccessible.h
+    app/clipboard.cpp
+    app/clipboard.h
     app/documentsession.cpp
     app/documentsession.h
     app/pixelprobe.cpp
