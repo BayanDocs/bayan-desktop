@@ -8,8 +8,9 @@
 // - on any engine's thread, that is inside any engine's callback, bayan_render_tile returns BAYAN_STATUS_WRONG_THREAD at once;
 // - bayan_engine_free called from inside the engine's own callback returns at once, and the engine thread finishes by itself;
 // - a failure that uses up the restarts stops the engine before its messages, the error panic and the engine.error that says restart: null
-//   (§14.2), are delivered: from then on bayan_engine_post and bayan_render_tile return BAYAN_STATUS_INTERNAL_ERROR, also inside the
-//   callback that receives them, and after that engine.error the callback is not called again;
+//   (§14.2), are delivered: from then on bayan_engine_post returns BAYAN_STATUS_INTERNAL_ERROR, also inside the callback that receives
+//   them, and so does bayan_render_tile outside any engine's callback (inside one it returns BAYAN_STATUS_WRONG_THREAD before it looks at
+//   whether the engine has stopped, as above); after that engine.error the callback is not called again;
 // - no exception ever crosses the C interface.
 // Its messages have the shapes of the protocol's JSON Schema (schema/engine-protocol.schema.json, a copy of the SDK's), and its errors the
 // codes, message identifiers and arguments that bayan-core's engine gives them (engine protocol §12).

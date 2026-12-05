@@ -397,7 +397,10 @@ void TestCInterface::theEngineHasStoppedWhenItsLastErrorArrives() {
   const auto postTo = [](BayanEngine *target, const QByteArray &json) {
     return bayan_engine_post(target, bytesOf(json), static_cast<std::size_t>(json.size()));
   };
-  engine.onMessage = [&](BayanEngine *self, const QJsonObject &message) {
+  // The callback keeps copies of the hellos and postTo, which are destroyed before the engine, whose destructor waits for its thread: on a
+  // run that fails early, a late message must find nothing destroyed. All else it uses is declared before the engine, or is the engine.
+  engine.onMessage = [&engine, &lastFailure, &inReply, &inError, &receivedByError, &arrived, &posted, postTo, helloInReply,
+                      helloInError](BayanEngine *self, const QJsonObject &message) {
     const qint64 re = message.value(u"re"_s).toInteger(0);
     if (re != 0 && re == lastFailure) {
       inReply = postTo(self, helloInReply);
