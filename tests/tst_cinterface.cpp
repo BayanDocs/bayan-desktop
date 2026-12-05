@@ -2,10 +2,10 @@
 // engine of bayan-core's C SDK (BAYAN_ENGINE=sdk). They call the C functions directly, with a callback of their own, to check what
 // bayan_ffi.h documents, which the stub must do as the real engine does: bayan_render_tile returns BAYAN_STATUS_WRONG_THREAD inside any
 // engine's callback, renders the tile after the messages posted before it and reports the render revision it shows, an engine freed from
-// inside its own callback delivers nothing more, and an engine whose restarts are used up has stopped (engine protocol §14.2). They also
-// check every message the engine sends in a conversation that reaches every kind of message it has against the protocol's JSON Schema: for
-// the stub, that it sends only messages the real engine could send; for the real engine, that the tests' checker accepts what the engine
-// really sends.
+// inside its own callback delivers nothing more, and an engine whose restarts are used up has stopped, already when the messages that say
+// so arrive (engine protocol §14.2). They also check every message the engine sends in a conversation that reaches every kind of message it
+// has against the protocol's JSON Schema: for the stub, that it sends only messages the real engine could send; for the real engine, that
+// the tests' checker accepts what the engine really sends.
 
 #include "bayan_ffi.h"
 #include "protocolschema.h"
@@ -14,6 +14,7 @@
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
+#include <QtCore/QScopeGuard>
 #include <QtCore/QSet>
 #include <QtTest/QTest>
 
@@ -25,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -172,6 +174,12 @@ public:
   }
   // Called by a test's onMessage when it frees the engine inside the callback, so that the destructor does not free it again.
   void markFreedInCallback() { freedInCallback_ = true; }
+  // Frees the engine from the test's thread: bayan_engine_free waits for the engine thread, and the callback is never called again after it
+  // returns (bayan_ffi.h), so the messages received are then all there will be.
+  void free() {
+    bayan_engine_free(engine_);
+    engine_ = nullptr;
+  }
 
 private:
   static void callback(void *userData, const std::uint8_t *json, std::size_t length) {
@@ -201,6 +209,28 @@ private:
 // Waits for the reply to a request and returns whether it succeeded.
 bool succeeds(RawEngine &engine, qint64 id) { return id > 0 && engine.waitForReply(id).value(u"ok"_s).toBool(false); }
 
+// Opened by one thread and waited for by another, for at most 10 seconds, as long as RawEngine::waitFor waits for a message.
+class Gate {
+public:
+  void open() {
+    {
+      const std::scoped_lock lock(mutex_);
+      open_ = true;
+    }
+    opened_.notify_all();
+  }
+  // Returns whether the gate was opened within 10 seconds.
+  bool wait() {
+    std::unique_lock lock(mutex_);
+    return opened_.wait_for(lock, 10s, [this] { return open_; });
+  }
+
+private:
+  std::mutex mutex_;
+  std::condition_variable opened_;
+  bool open_ = false;
+};
+
 } // namespace
 
 class TestCInterface final : public QObject {
@@ -213,6 +243,7 @@ private slots:
   void tilesCarryTheRenderRevision();
   void freeingInsideTheCallbackDeliversNothingMore();
   void theEngineStopsAfterItsLastRestart();
+  void theEngineHasStoppedWhenItsLastErrorArrives();
   void everyMessageOfTheEngineMatchesTheSchema();
 };
 
@@ -242,12 +273,14 @@ void TestCInterface::renderTileReturnsWrongThreadInsideAnyCallback() {
     }
   };
   QVERIFY(succeeds(engine, engine.request(u"hello"_s, helloPayload())));
+  // The message posted from inside the callback is handled after the current one: it has no identifier, so the engine reports its error as
+  // engine.error. The statuses are read only once that has arrived: RawEngine keeps each message before it runs onMessage, so the reply to
+  // hello can arrive while the callback is still making its calls, but the engine.error only after the callback has returned.
+  const QJsonObject error = engine.waitFor([](const QJsonObject &message) { return message.value(u"type"_s) == u"engine.error"_s; });
   QCOMPARE(ownStatus.load(), BAYAN_STATUS_WRONG_THREAD);
   QCOMPARE(otherStatus.load(), BAYAN_STATUS_WRONG_THREAD);
   QCOMPARE(postStatus.load(), BAYAN_STATUS_OK);
-  // The message posted from inside the callback is handled after the current one: it has no identifier, so the engine reports its error as
-  // engine.error.
-  QVERIFY(!engine.waitFor([](const QJsonObject &message) { return message.value(u"type"_s) == u"engine.error"_s; }).isEmpty());
+  QVERIFY(!error.isEmpty());
   // Outside any callback the same call renders the tile.
   QVERIFY(succeeds(engine,
                    engine.request(u"doc.open"_s, QJsonObject{{u"blob"_s, static_cast<qint64>(bayan_blob_put(engine.get(), nullptr, 0))}})));
@@ -335,6 +368,66 @@ void TestCInterface::theEngineStopsAfterItsLastRestart() {
   const qsizetype received = engine.received().size();
   QTest::qWait(200);
   QCOMPARE(engine.received().size(), received);
+}
+
+void TestCInterface::theEngineHasStoppedWhenItsLastErrorArrives() {
+  // The engine stops before it delivers the messages of the failure that uses up its restarts, the error panic in reply to the message that
+  // failed and the engine.error that says restart: null, as bayan-core's engine thread does (engine protocol §14.2). So posting fails with
+  // BAYAN_STATUS_INTERNAL_ERROR (bayan_ffi.h) inside the callback that receives either of them, and on another thread as soon as the
+  // engine.error has arrived. Here the callback waits until the test's thread has posted, so that the two threads take their turns in a
+  // fixed order and the outcome does not depend on which of them runs first. Rendering fails too, and the callback is not called again:
+  // once bayan_engine_free has returned, which waits for the engine thread, nothing has followed that engine.error.
+  Gate arrived;
+  Gate posted;
+  std::atomic<qint64> lastFailure{0};
+  std::atomic<int> inReply{-1};
+  std::atomic<int> inError{-1};
+  std::atomic<qsizetype> receivedByError{0};
+  RawEngine engine(allowPanic());
+  QVERIFY(engine.get() != nullptr);
+  // Opened however the test ends, so that the callback never waits for a test that has stopped.
+  const auto release = qScopeGuard([&posted] { posted.open(); });
+  // Every post is a hello with an identifier of its own, the message with which a shell starts a new session after a failure.
+  const auto hello = [&engine] {
+    return compact(QJsonObject{{u"v"_s, 1}, {u"id"_s, engine.takeId()}, {u"type"_s, u"hello"_s}, {u"payload"_s, helloPayload()}});
+  };
+  const QByteArray helloInReply = hello();
+  const QByteArray helloInError = hello();
+  const QByteArray helloOutside = hello();
+  const auto postTo = [](BayanEngine *target, const QByteArray &json) {
+    return bayan_engine_post(target, bytesOf(json), static_cast<std::size_t>(json.size()));
+  };
+  engine.onMessage = [&](BayanEngine *self, const QJsonObject &message) {
+    const qint64 re = message.value(u"re"_s).toInteger(0);
+    if (re != 0 && re == lastFailure) {
+      inReply = postTo(self, helloInReply);
+    } else if (message.value(u"type"_s) == u"engine.error"_s && message.value(u"payload"_s).toObject().value(u"restart"_s).isNull() &&
+               receivedByError == 0) {
+      inError = postTo(self, helloInError);
+      receivedByError = engine.received().size();
+      arrived.open();
+      posted.wait();
+    }
+  };
+  // Three failures within ten minutes use up the restarts, and the fourth stops the engine, which handles the messages in order.
+  for (int failure = 1; failure <= 3; ++failure) {
+    QVERIFY(engine.request(u"hello"_s, helloPayload()) > 0);
+    QVERIFY(engine.request(u"diag.panic"_s) > 0);
+  }
+  QVERIFY(engine.request(u"hello"_s, helloPayload()) > 0);
+  lastFailure = engine.takeId();
+  QCOMPARE(engine.rawRequest(QJsonObject{{u"v"_s, 1}, {u"id"_s, lastFailure.load()}, {u"type"_s, u"diag.panic"_s}}), lastFailure.load());
+  QVERIFY(arrived.wait());
+  // The engine.error has arrived, and the callback that received it is still running: the test's thread posts now.
+  const int outside = postTo(engine.get(), helloOutside);
+  posted.open();
+  QCOMPARE(std::tuple(inReply.load(), inError.load(), outside),
+           std::tuple(BAYAN_STATUS_INTERNAL_ERROR, BAYAN_STATUS_INTERNAL_ERROR, BAYAN_STATUS_INTERNAL_ERROR));
+  QCOMPARE(renderTile(engine.get()), BAYAN_STATUS_INTERNAL_ERROR);
+  engine.free();
+  const QList<QJsonObject> received = engine.received();
+  QCOMPARE(received.size(), receivedByError.load());
+  QCOMPARE(received.last().value(u"payload"_s).toObject().value(u"restart"_s), QJsonValue(QJsonValue::Null));
 }
 
 void TestCInterface::freeingInsideTheCallbackDeliversNothingMore() {

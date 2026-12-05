@@ -7,8 +7,9 @@
 // - the message callback runs on that thread, one message at a time, and nothing reaches it once the engine is stopping;
 // - on any engine's thread, that is inside any engine's callback, bayan_render_tile returns BAYAN_STATUS_WRONG_THREAD at once;
 // - bayan_engine_free called from inside the engine's own callback returns at once, and the engine thread finishes by itself;
-// - once an engine.error has said restart: null (§14.2), the engine has stopped: bayan_engine_post and bayan_render_tile return
-//   BAYAN_STATUS_INTERNAL_ERROR, and the callback is not called again;
+// - a failure that uses up the restarts stops the engine before its messages, the error panic and the engine.error that says restart: null
+//   (§14.2), are delivered: from then on bayan_engine_post and bayan_render_tile return BAYAN_STATUS_INTERNAL_ERROR, also inside the
+//   callback that receives them, and after that engine.error the callback is not called again;
 // - no exception ever crosses the C interface.
 // Its messages have the shapes of the protocol's JSON Schema (schema/engine-protocol.schema.json, a copy of the SDK's), and its errors the
 // codes, message identifiers and arguments that bayan-core's engine gives them (engine protocol §12).
@@ -303,7 +304,8 @@ struct BayanEngine {
   std::condition_variable wakeUp;
   std::deque<Job> inbox;
   bool stopping = false;
-  // An engine.error said restart: null (engine protocol §14.2): the engine has stopped and answers nothing more.
+  // The engine has used up its restarts (engine protocol §14.2) and answers nothing more. Set before the messages that say so are
+  // delivered, and only on the engine thread, which may therefore read it without the lock.
   bool stopped = false;
   // A message was posted or a tile requested: the callback can no longer change.
   bool posted = false;
@@ -378,7 +380,7 @@ void BayanEngine::run() {
       inbox.pop_front();
     }
     // Once the engine has stopped after using up its restarts (engine protocol §14.2), it answers nothing more: queued messages are
-    // dropped, and queued tile requests fail.
+    // dropped, and queued tile requests fail. So the engine.error that said so stays the last message, which send() relies on.
     if (stopped) {
       if (auto *tile = std::get_if<TileJob>(&job)) {
         tile->answer.set_value(refused(BAYAN_STATUS_INTERNAL_ERROR));
@@ -399,12 +401,15 @@ void BayanEngine::run() {
     try {
       handle(std::get<QByteArray>(job));
     } catch (...) {
-      // Like a caught panic in the real engine: report it and keep running.
-      try {
-        QJsonObject failure = errorObject(u"internal"_s);
-        failure.insert(u"recoverable"_s, true);
-        event(u"engine.error"_s, failure);
-      } catch (...) { // NOLINT(bugprone-empty-catch): out of memory while reporting an error; nothing more can be done for this message.
+      // Like a caught panic in the real engine: report it and keep running. Not once the engine has stopped, which handlePanic does before
+      // it builds its last messages: nothing may follow them.
+      if (!stopped) {
+        try {
+          QJsonObject failure = errorObject(u"internal"_s);
+          failure.insert(u"recoverable"_s, true);
+          event(u"engine.error"_s, failure);
+        } catch (...) { // NOLINT(bugprone-empty-catch): out of memory while reporting an error; nothing more can be done for this message.
+        }
       }
     }
   }
@@ -420,9 +425,10 @@ void BayanEngine::send(const QJsonObject &message) {
   void *targetData = nullptr;
   {
     const std::scoped_lock lock(mutex);
-    // Once the engine is stopping, nothing more reaches the callback, also when the callback itself has just freed the engine; nor once it
-    // has stopped after using up its restarts.
-    if (stopping || stopped) {
+    // Once the engine is stopping, nothing more reaches the callback, also when the callback itself has just freed the engine. Once it has
+    // stopped after using up its restarts, the messages of the failure that stopped it are still delivered, and they are the last: run()
+    // handles nothing after them.
+    if (stopping) {
       return;
     }
     target = callback;
@@ -717,23 +723,25 @@ void BayanEngine::handlePanic(qint64 id) {
   }
   // What the real engine does when a message's handler panics: the session is discarded with its document, the message is answered with
   // the error panic, and engine.error says that the session is gone and what follows (engine protocol §14.2): restart { number, limit },
-  // after which the next message other than hello gets handshake_required, or null, after which the engine has stopped. The value is the
-  // next one of the test switch "restarts"; the stub counts nothing.
+  // after which the next message other than hello gets handshake_required, or null, when the engine has stopped. The value is the next one
+  // of the test switch "restarts"; the stub counts nothing.
   handshakeDone = false;
   documentOpen = false;
+  const QJsonValue restart = restartsUsed < restarts.size() ? restarts.at(restartsUsed++) : QJsonValue(QJsonValue::Null);
+  if (restart.isNull()) {
+    // Before this failure's messages are delivered, as in bayan-core's engine thread, so that posting and rendering already fail when the
+    // shell reacts to either of them, inside the callback or at once on another thread.
+    const std::scoped_lock lock(mutex);
+    stopped = true;
+  }
   const QJsonObject panic = errorObject(u"panic"_s);
   if (id > 0) {
     send(QJsonObject{{u"v"_s, kProtocolVersion}, {u"re"_s, id}, {u"ok"_s, false}, {u"error"_s, panic}});
   }
-  const QJsonValue restart = restartsUsed < restarts.size() ? restarts.at(restartsUsed++) : QJsonValue(QJsonValue::Null);
   QJsonObject failure = panic;
   failure.insert(u"recoverable"_s, false);
   failure.insert(u"restart"_s, restart);
   event(u"engine.error"_s, failure);
-  if (restart.isNull()) {
-    const std::scoped_lock lock(mutex);
-    stopped = true;
-  }
 }
 
 TileResult BayanEngine::renderTile(const QByteArray &requestBytes, std::uint32_t width, std::uint32_t height) const {
