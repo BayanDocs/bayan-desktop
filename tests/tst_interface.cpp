@@ -9,11 +9,14 @@
 #include "documentsession.h"
 #include "engine.h"
 #include "enginemessages.h"
+#include "viewgeometry.h"
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonObject>
 #include <QtCore/QJsonValue>
+#include <QtCore/QPointF>
+#include <QtCore/QRectF>
 #include <QtGui/QAccessible>
 #include <QtGui/QClipboard>
 #include <QtGui/QGuiApplication>
@@ -100,6 +103,8 @@ struct Interface {
   // The last request posted when the session received the latest unrecoverable engine.error, just before it handled it: requests up to
   // this one were sent while the session still had its document, as it may until it learns of the failure.
   qint64 postedBeforeFailure = -1;
+  // The payload of the last view.set the session sent while openInterface() watched.
+  QJsonObject lastView;
 
   Interface() = default;
   Interface(const Interface &) = delete;
@@ -115,14 +120,43 @@ struct Interface {
   [[nodiscard]] QQuickItem *item(const QString &name) const { return window->findChild<QQuickItem *>(name); }
 };
 
+// Whether the last view.set that the session sent describes what the canvas shows now, worked out as DocumentCanvas::sendView does: the
+// viewport of the view geometry of the session's pages and the canvas's size, scroll position and place in the window, its zoom, and the
+// window's device pixel ratio.
+bool sentTheViewItShows(const Interface &ui) {
+  const bayan::DocumentCanvas &canvas = *ui.canvas;
+  const double ratio = ui.window->effectiveDevicePixelRatio();
+  const QRectF viewport = bayan::ViewGeometry(ui.session->pages(),
+                                              bayan::ViewState{
+                                                  .zoom = canvas.zoom(),
+                                                  .devicePixelRatio = ratio,
+                                                  .viewportSize = canvas.size(),
+                                                  .contentPosition = QPointF(canvas.contentX(), canvas.contentY()),
+                                                  .sceneOffset = canvas.mapToScene(QPointF(0, 0)),
+                                              })
+                              .viewport();
+  const QJsonObject shown{{u"x"_s, viewport.x()}, {u"y"_s, viewport.y()}, {u"width"_s, viewport.width()}, {u"height"_s, viewport.height()}};
+  return ui.lastView.value(u"viewport"_s).toObject() == shown && ui.lastView.value(u"zoom"_s) == QJsonValue(canvas.zoom()) &&
+         ui.lastView.value(u"device_scale"_s) == QJsonValue(ratio);
+}
+
 // Opens the interface on an engine with this configuration and, unless told not to, waits until it shows the document with keyboard focus
-// in it.
+// in it and the canvas has sent the view.set for what it shows. The session's first view.set, sent as the document opens, describes the
+// canvas as it was before it had its size, and the canvas sends the one for what it shows 100 ms after its view last changed
+// (DocumentCanvas::scheduleView: a new size, zoom or device pixel ratio, or new pages), which can come after the document is shown. Without
+// this wait it would reach the engine during whichever test came next, and a test that counts or lists the messages sent would find one it
+// did not cause.
 std::unique_ptr<Interface> openInterface(const QJsonObject &config = {}, bool waitForTheDocument = true) {
   auto ui = std::make_unique<Interface>();
   ui->engine = bayan::Engine::create(config);
   if (!ui->engine) {
     return nullptr;
   }
+  ui->engine->setSentObserverForTesting([raw = ui.get()](const QJsonObject &envelope) {
+    if (envelope.value(u"type"_s) == u"view.set"_s) {
+      raw->lastView = envelope.value(u"payload"_s).toObject();
+    }
+  });
   // Connected before the session's own connection, so that it runs first.
   QObject::connect(ui->engine.get(), &bayan::Engine::eventReceived, ui->engine.get(),
                    [raw = ui.get()](const QString &type, const QJsonObject &payload) {
@@ -147,12 +181,14 @@ std::unique_ptr<Interface> openInterface(const QJsonObject &config = {}, bool wa
   ui->session->start();
   ui->window->requestActivate();
   if (!waitForTheDocument) {
+    ui->engine->setSentObserverForTesting({});
     return ui;
   }
   if (!QTest::qWaitFor([&ui] { return ui->session->status() == Status::Ready && ui->canvas->tilesComplete(); }) ||
-      !QTest::qWaitFor([&ui] { return ui->canvas->hasActiveFocus(); })) {
+      !QTest::qWaitFor([&ui] { return ui->canvas->hasActiveFocus(); }) || !QTest::qWaitFor([&ui] { return sentTheViewItShows(*ui); })) {
     return nullptr;
   }
+  ui->engine->setSentObserverForTesting({});
   return ui;
 }
 
@@ -255,7 +291,6 @@ void TestInterface::thePagesScrollWithTheKeysThatTheDocumentSendsToTheEngine() {
   bayan::Engine &engine = *ui->engine;
   const double bottom = canvas.contentHeight() - canvas.height();
   QVERIFY(bottom > bayan::DocumentCanvas::kArrowScrollStep);
-  QTest::qWait(300); // Lets a view.set scheduled while the document opened go out first.
   // In the document, the keys go to the engine and the view stays.
   qint64 before = engine.lastPostedRequest();
   QTest::keyClick(ui->window, Qt::Key_PageDown);
