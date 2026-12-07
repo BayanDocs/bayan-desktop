@@ -6,10 +6,11 @@
 # lists from the job "Linux · Ubuntu package files" (FU-31), which runs without the container, may only read the repository and installs
 # nothing: scripts/ubuntu-packages.sh puts each file into a folder, from the cache or else from the snapshot of Ubuntu's archive, Launchpad
 # or the live archive, checked against the lock's size and SHA-256; only runs on main save the folder in the cache (actions/cache); and
-# the job hands the checked files, and nothing else, to the Linux jobs as a workflow artifact kept for a day. Each Linux job checks every
-# file again against the lock of its own checkout, and only then installs them with dpkg, in apt's recorded order, without apt and without
-# network. So the cache is unpacked only where nothing is installed, and no file that does not match the lock reaches dpkg. The job
-# "Ubuntu packages lock" (ubuntu-packages.yml) checks the lock itself.
+# the job hands the checked files, and nothing else, to the Linux jobs as a workflow artifact kept for a day, which they download by the ID
+# that its upload reported, never by its name (FU-36). Each Linux job checks every file again against the lock of its own checkout, and
+# only then installs them with dpkg, in apt's recorded order, without apt and without network. So the cache is unpacked only where nothing
+# is installed, and no file that does not match the lock reaches dpkg. The job "Ubuntu packages lock" (ubuntu-packages.yml) checks the lock
+# itself.
 # Python is Ubuntu 24.04's Python 3 in the Linux containers and the runner image's own Python 3 on macOS and Windows, as in every other
 # BayanDocs workflow, so nothing is downloaded for it; each job checks that it is 3.11 or newer, which scripts/dev-setup.sh and the tests
 # need, and prints its version.
@@ -33,7 +34,9 @@ permissions: {}
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Only a newer push to the same pull request cancels a run: a later push to main never cancels a run of main that has started, with its
+  # cache save (L3 of the architecture review of 2026-10-27).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # The Ubuntu package files of the two Linux jobs below, restored from the cache, fetched and checked, and on main saved, in a job of their
@@ -52,6 +55,10 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read # check out the repository: the lock and scripts/ubuntu-packages.sh
+    # The ID that the artifact service gave the uploaded files. The Linux jobs download them by this ID, never by the artifact's name, so
+    # that an artifact that another job of the run uploaded under the same name is not taken instead (FU-36).
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -72,6 +79,7 @@ jobs:
           key: ubuntu-packages-v1-${{ hashFiles('deps/ubuntu-packages.lock') }}
       # The folder holds nothing but the package files that fetch checked; they are compressed already, so they are not compressed again.
       - name: Hand the checked files to the Linux jobs, as an artifact kept for a day
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ubuntu-packages
@@ -88,40 +96,53 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     # A container from the base image of deps/ubuntu-packages.lock (tests/ubuntu-packages/test_lock.py keeps them equal): Ubuntu 24.04 with
-    # ca-certificates, curl and git. Its steps run as root, with bash.
+    # ca-certificates, curl and git. Its steps run as root.
     container:
       image: docker.io/library/buildpack-deps:noble-scm@sha256:0f0bbda28bd5dfb36cf03fec38f05de01899ac76c68bfa68bd39dd40a49f9861 # created 2026-11-12T00:17:04Z
-    defaults:
-      run:
-        shell: bash
+    # No defaults: run: shell: in this job: its first step runs in the container's default shell, so that nothing set here can make it run
+    # something else than its script (FU-36; tests/ubuntu-packages/test_lock.py). The other steps that run a script name bash themselves.
     timeout-minutes: 45
     permissions:
       contents: read # check out the repository
     steps:
+      # The download below finds the package files by the ID that their upload reported (FU-36). download-artifact downloads every
+      # artifact of the run when it is given an empty ID, so this step also stops the job unless the ID is a number. Written for POSIX sh.
       - name: Stop unless the Ubuntu package files were fetched and checked
         env:
           RESULT: ${{ needs.ubuntu-packages.result }}
+          UBUNTU_PACKAGES_ID: ${{ needs.ubuntu-packages.outputs.artifact-id }}
         run: |
           if [ "$RESULT" != success ]; then
             echo "::error::The job \"Linux · Ubuntu package files\" did not succeed (its result is $RESULT), so there are no package files to install."
             exit 1
           fi
+          case "$UBUNTU_PACKAGES_ID" in
+            '' | 0* | *[!0-9]*)
+              echo "::error::The job \"Linux · Ubuntu package files\" reported no artifact ID for the package files."
+              exit 1
+              ;;
+          esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The full history: the supply_chain.qt_release_age test finds the commit that pinned the Qt version in deps/qt.json.
           fetch-depth: 0
           persist-credentials: false
       - name: Let git use the checkout, which belongs to the runner's user and not to the container's root
+        shell: bash
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      # download-artifact checks the artifact against the digest recorded when it was uploaded, and writes nothing outside the folder.
+      # By the ID that the upload of the job "Linux · Ubuntu package files" reported, never by the artifact's name, which another job of
+      # the run could have uploaded under: then the download fails (FU-36). download-artifact checks the artifact against the digest
+      # recorded when it was uploaded, and writes nothing outside the folder.
       - name: Download the Ubuntu package files that the job "Linux · Ubuntu package files" fetched and checked
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ubuntu-packages
+          artifact-ids: ${{ needs.ubuntu-packages.outputs.artifact-id }}
           path: ${{ runner.temp }}/ubuntu-packages
       - name: Check every file again against this checkout's deps/ubuntu-packages.lock, then install the packages with dpkg, in apt's recorded order, without apt and without network
+        shell: bash
         run: sh scripts/ubuntu-packages.sh install deps/ubuntu-packages.lock "$RUNNER_TEMP/ubuntu-packages"
       - name: Use the container's Python 3 (Ubuntu 24.04's, 3.11 or newer; nothing is downloaded)
+        shell: bash
         run: |
           # Every python3 and python on PATH, in order, until one is 3.11 or newer: on Windows python3 can be the Microsoft Store's placeholder,
           # and on macOS Apple's /usr/bin/python3 is 3.9. The later steps, scripts/dev-setup.sh included, use the one found here ($PYTHON).
@@ -135,18 +156,24 @@ jobs:
           echo 'No Python 3.11 or newer on PATH' >&2
           exit 1
       - name: The pinned Qt release is at least 24 hours old (ADR-0017 rule 4), checked before Qt is installed and its tools run in the build
+        shell: bash
         run: '"$PYTHON" scripts/check-qt-release-age.py'
       - name: Install pinned tools and Qt
+        shell: bash
         run: scripts/dev-setup.sh
       - name: Verification gate (build, clang-format, clang-tidy, qmllint, tests, headless smoke test)
+        shell: bash
         run: cmake --workflow --preset verify
       - name: Engine SDK path (stub built as a stand-in SDK; build and engine tests with BAYAN_ENGINE=sdk)
+        shell: bash
         run: scripts/test-engine-sdk.sh
       - name: Build the bayan-core C SDK from the commit pinned in deps/bayan-core.json
+        shell: bash
         run: scripts/build-engine-sdk.sh
       - name: Real engine (CORE-007's mock document; build and engine tests with BAYAN_ENGINE=sdk, none of them skipped)
         env:
           BAYAN_REQUIRE_MOCK_DOCUMENT: '1'
+        shell: bash
         run: scripts/test-engine-sdk.sh --sdk build/bayan-core-sdk
 
   sanitizers:
@@ -156,40 +183,52 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     # A container from the base image of deps/ubuntu-packages.lock (tests/ubuntu-packages/test_lock.py keeps them equal): Ubuntu 24.04 with
-    # ca-certificates, curl and git. Its steps run as root, with bash.
+    # ca-certificates, curl and git. Its steps run as root.
     container:
       image: docker.io/library/buildpack-deps:noble-scm@sha256:0f0bbda28bd5dfb36cf03fec38f05de01899ac76c68bfa68bd39dd40a49f9861 # created 2026-11-12T00:17:04Z
-    defaults:
-      run:
-        shell: bash
+    # As in the Linux job: no defaults: run: shell:, so that the first step runs in the container's default shell, and the other steps that
+    # run a script name bash themselves (FU-36).
     timeout-minutes: 45
     permissions:
       contents: read # check out the repository
     steps:
+      # As in the Linux job: the download below goes by the ID that the upload reported (FU-36), so this step also stops the job unless the
+      # ID is a number, which download-artifact would otherwise take as "every artifact of the run" when empty. Written for POSIX sh.
       - name: Stop unless the Ubuntu package files were fetched and checked
         env:
           RESULT: ${{ needs.ubuntu-packages.result }}
+          UBUNTU_PACKAGES_ID: ${{ needs.ubuntu-packages.outputs.artifact-id }}
         run: |
           if [ "$RESULT" != success ]; then
             echo "::error::The job \"Linux · Ubuntu package files\" did not succeed (its result is $RESULT), so there are no package files to install."
             exit 1
           fi
+          case "$UBUNTU_PACKAGES_ID" in
+            '' | 0* | *[!0-9]*)
+              echo "::error::The job \"Linux · Ubuntu package files\" reported no artifact ID for the package files."
+              exit 1
+              ;;
+          esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The full history: the supply_chain.qt_release_age test finds the commit that pinned the Qt version in deps/qt.json.
           fetch-depth: 0
           persist-credentials: false
       - name: Let git use the checkout, which belongs to the runner's user and not to the container's root
+        shell: bash
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      # download-artifact checks the artifact against the digest recorded when it was uploaded, and writes nothing outside the folder.
+      # By the ID that the upload of the job "Linux · Ubuntu package files" reported, never by the artifact's name (FU-36), as in the Linux
+      # job. download-artifact checks the artifact against the digest recorded when it was uploaded, and writes nothing outside the folder.
       - name: Download the Ubuntu package files that the job "Linux · Ubuntu package files" fetched and checked
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ubuntu-packages
+          artifact-ids: ${{ needs.ubuntu-packages.outputs.artifact-id }}
           path: ${{ runner.temp }}/ubuntu-packages
       - name: Check every file again against this checkout's deps/ubuntu-packages.lock, then install the packages with dpkg, in apt's recorded order, without apt and without network
+        shell: bash
         run: sh scripts/ubuntu-packages.sh install deps/ubuntu-packages.lock "$RUNNER_TEMP/ubuntu-packages"
       - name: Use the container's Python 3 (Ubuntu 24.04's, 3.11 or newer; nothing is downloaded)
+        shell: bash
         run: |
           # Every python3 and python on PATH, in order, until one is 3.11 or newer: on Windows python3 can be the Microsoft Store's placeholder,
           # and on macOS Apple's /usr/bin/python3 is 3.9. The later steps, scripts/dev-setup.sh included, use the one found here ($PYTHON).
@@ -203,21 +242,26 @@ jobs:
           echo 'No Python 3.11 or newer on PATH' >&2
           exit 1
       - name: The pinned Qt release is at least 24 hours old (ADR-0017 rule 4), checked before Qt is installed and its tools run in the build
+        shell: bash
         run: '"$PYTHON" scripts/check-qt-release-age.py'
       - name: Install pinned tools and Qt
         id: tools
+        shell: bash
         run: scripts/dev-setup.sh
       - name: Sanitizer build and tests (every test, against the stub engine)
+        shell: bash
         run: cmake --workflow --preset asan
       # The real engine's two steps run even when the stub's failed, so that every run reports both; the job fails if any step fails.
       - name: Build the bayan-core C SDK from the commit pinned in deps/bayan-core.json
         id: engine-sdk
         if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        shell: bash
         run: scripts/build-engine-sdk.sh
       - name: Real engine under the sanitizers (CORE-007's mock document; build and engine tests with BAYAN_ENGINE=sdk, none of them skipped)
         if: ${{ !cancelled() && steps.engine-sdk.outcome == 'success' }}
         env:
           BAYAN_REQUIRE_MOCK_DOCUMENT: '1'
+        shell: bash
         run: scripts/test-engine-sdk.sh --sdk build/bayan-core-sdk --sanitizers
 
   macos:
