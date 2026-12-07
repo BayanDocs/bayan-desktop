@@ -587,7 +587,7 @@ def write_permissions(body: list[str]) -> list[str]:
 
 
 # The checks that main's ruleset requires in bayan-desktop, by the names that GitHub shows for their jobs: REPOSITORIES["bayan-desktop"] and
-# EVERY_REPOSITORY_CHECKS in docs/scripts/github-settings.py, which apply them. A job that one of them names and that needs a job that
+# EVERY_REPOSITORY_CHECKS in docs/scripts/github-settings.py (as of docs 0a4cd0b), which apply them. A job that one of them names and that needs a job that
 # unpacks the cache must fail, not be skipped, when that job failed (test_the_required_jobs_that_need_a_job_that_unpacks_the_cache_...).
 REQUIRED_CHECKS = {
     "Linux · verification gate",
@@ -599,6 +599,7 @@ REQUIRED_CHECKS = {
     "REUSE lint",
     "No update bots",
     "pip-audit",
+    "Names and shared workflows",
     "Workflow lint",
     "CodeQL (actions)",
     "CodeQL (python)",
