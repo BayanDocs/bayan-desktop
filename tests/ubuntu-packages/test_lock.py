@@ -32,10 +32,11 @@ that names download-artifact outside a step that the test checks. .github/supply
 BayanDocs repositories, checks the shared workflows (codeql.yml and scorecard.yml) in the same way, and their SARIF files and CodeQL caches.
 
 The workflows are read as text, with the Python standard library only, by a reader of the plain layout that they use: two spaces per
-level, "key: value", lists as "[a, b]" or "- a" below their key, block scalars ("|" and ">"), "{}", plain and quoted values, comments. It
-fails closed: it raises ReadError on every line outside a block scalar that is not in that layout (a quoted or explicit key, a space before
-a key's colon, a flow mapping other than "{}", an anchor, an alias, a tag, a merge key, a value or list continued on the next line, an
-escape in a double-quoted value, a colon that YAML reads as a key's, a list at the indentation of its key), and, anywhere, on a character
+level, "key: value", lists as "[a, b]" or "- a" below their key, literal block scalars ("|"), "{}", plain and quoted values, comments.
+It fails closed: it raises ReadError on every line outside a literal block scalar that is not in that layout (a quoted or explicit key, a
+space before a key's colon, a flow mapping other than "{}", an anchor, an alias, a tag, a merge key, a folded block scalar (">"), whose
+lines YAML joins into one, a value or list continued on the next line, an escape in a double-quoted value, a colon that YAML reads as a
+key's, a list at the indentation of its key), and, anywhere, on a character
 that YAML parsers may read as a line break or that does not show: every control character but the line feed (a tab, or a carriage return
 that does not end a line), every format character, the line and paragraph separators, and every space but ASCII's. So a workflow that it
 would misread fails the test instead of passing unchecked. Each check is also tested on a broken example, so that a check that can no
@@ -181,8 +182,11 @@ class ReadError(Exception):
 # A key of a mapping, possibly the first key of a list item, as this reader reads it: a plain name directly followed by its colon, and its
 # value after one or more spaces.
 KEY_LINE = re.compile(r"( *)(- )?([A-Za-z0-9_-]+):(?: +(.*))?")
-# A block scalar's indicator, | or >, with or without - or +: this reader reads no indentation indicator and no comment after it.
-BLOCK_SCALAR = re.compile(r"[|>][-+]?")
+# A literal block scalar's indicator, | with or without - or +: this reader reads no indentation indicator and no comment after it.
+BLOCK_SCALAR = re.compile(r"\|[-+]?")
+# A folded block scalar's indicator, > with or without - or +, which this reader refuses: YAML joins the lines of a folded block scalar into
+# one, so a script would run otherwise than its lines show, for example with an "exit 1" that becomes the arguments of the line before it.
+FOLDED_SCALAR = re.compile(r">[-+]?")
 # A comment after a value, or nothing.
 COMMENT_OR_NOTHING = re.compile(r"(?: +#.*)?")
 
@@ -245,8 +249,9 @@ def check_value(value: str, where: str) -> None:
 def workflow_lines(workflow: str) -> list[str]:
     """The lines of a workflow, a carriage return before a line feed removed, after checking that this reader reads every one of them as
     YAML parsers do: raises ReadError, naming the line, on a character that YAML parsers may read as a line break or that does not show, on
-    a list item at the indentation of the key whose value it is (which the reader would not take as that value), and on a line outside a
-    block scalar that is not blank, a comment, a key with a value that this reader reads, or a list item."""
+    a folded block scalar (whose lines YAML joins into one), on a list item at the indentation of the key whose value it is (which the
+    reader would not take as that value), and on a line outside a literal block scalar that is not blank, a comment, a key with a value
+    that this reader reads, or a list item."""
     lines = workflow.replace("\r\n", "\n").split("\n")
     scalar_of = None  # the indent of the key whose block scalar the lines below belong to, while they do
     parent = None  # the indent of the last key whose value is below it, until the next line with content
@@ -274,6 +279,8 @@ def workflow_lines(workflow: str) -> list[str]:
             continue
         value = match.group(4) or ""
         key_indent = len(match.group(1)) + len(match.group(2) or "")
+        if FOLDED_SCALAR.fullmatch(value.rstrip()):
+            raise ReadError(f"{where}: a folded block scalar, whose lines YAML joins into one: {value.strip()}")
         if BLOCK_SCALAR.fullmatch(value.rstrip()):
             scalar_of = key_indent
         elif value.strip() and not value.startswith("#"):
@@ -495,10 +502,13 @@ def step_mapping(step: list[str], key: str) -> dict[str, str]:
 
 
 def step_script(step: list[str]) -> list[str]:
-    """A step's script: the value of its run: key, or the lines of the block below it, each trimmed; comment lines are left out."""
+    """A step's script: the value of its run: key, or the lines of the literal block scalar below it, each trimmed; comment lines are left
+    out. Raises ReadError for a folded block scalar, whose lines YAML joins into one, which the reader refuses too."""
     run = step_keys(step).get("run")
     if run is None:
         return []
+    if FOLDED_SCALAR.fullmatch(run[1]):
+        raise ReadError(f"a run: script as a folded block scalar, whose lines YAML joins into one: {run[1]}")
     if not BLOCK_SCALAR.fullmatch(run[1]):
         return [run[1]]
     return [line.strip() for line in lines_below(step, run[0])]
@@ -621,7 +631,7 @@ def sets_key(lines: list[str], key: str) -> bool:
 
 def setting_lines(body: list[str]) -> list[str]:
     """The lines of a job's body apart from the inputs that a step gives its action (below with:), which reach no shell, and the lines of
-    block scalars."""
+    literal block scalars (the reader refuses folded ones)."""
     left: set[int] = set()
     for index, line in enumerate(body):
         entry = key_of(line)
@@ -1085,10 +1095,10 @@ jobs:
       contents: 'write'
     steps:
       - uses: "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
-  folded:
+  block:
     runs-on: ubuntu-24.04
     steps:
-      - uses: >-
+      - uses: |-
           actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
 """
 
@@ -1348,11 +1358,11 @@ jobs:
       - uses: GitHub/CodeQL-Action/Init@v4 # which GitHub finds in any letter case, with any ref
         with:
           languages: c-cpp
-  folded:
+  block:
     runs-on: ubuntu-24.04
     steps:
       - run: sh scripts/ubuntu-packages.sh install deps/ubuntu-packages.lock "$RUNNER_TEMP/ubuntu-packages"
-      - uses: >-
+      - uses: |-
           github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066
         env:
           CODEQL_OVERLAY_DATABASE_MODE: none
@@ -1680,12 +1690,12 @@ class TheChecksThemselves(unittest.TestCase):
 
     def test_a_job_that_installs_and_unpacks_a_cache_or_unpacks_it_in_a_container_or_with_write_access_is_found(self) -> None:
         jobs = cache_jobs(EXAMPLE_CACHE_WORKFLOW)
-        # "installer" names actions/cache only in a comment; "spelled", "quoted" and "folded" name it in a uses: written otherwise (FU-36).
-        self.assertEqual(sorted(jobs), ["both", "files", "folded", "quoted", "spelled", "writer"])
+        # "installer" names actions/cache only in a comment; "spelled", "quoted" and "block" name it in a uses: written otherwise (FU-36).
+        self.assertEqual(sorted(jobs), ["block", "both", "files", "quoted", "spelled", "writer"])
         self.assertEqual(sorted(set(installing_jobs(EXAMPLE_CACHE_WORKFLOW)) & set(jobs)), ["both"])
         self.assertEqual(
             {job: container_image(body) is not None for job, body in jobs.items()},
-            {"files": False, "both": True, "writer": False, "spelled": False, "quoted": False, "folded": False},
+            {"files": False, "both": True, "writer": False, "spelled": False, "quoted": False, "block": False},
         )
         self.assertEqual(
             {job: write_permissions(body) for job, body in jobs.items()},
@@ -1695,7 +1705,7 @@ class TheChecksThemselves(unittest.TestCase):
                 "writer": ["actions: write # for example to delete caches"],
                 "spelled": [],
                 "quoted": ["contents: 'write'"],
-                "folded": [],
+                "block": [],
             },
         )
 
@@ -1776,7 +1786,7 @@ name: Example
 
     def test_a_job_that_installs_the_lock_and_lets_codeql_restore_a_cache_is_found(self) -> None:
         bodies = job_bodies(EXAMPLE_CODEQL_WORKFLOW)
-        self.assertEqual(sorted(installing_jobs(EXAMPLE_CODEQL_WORKFLOW)), ["folded", "partly", "spelled", "with", "without"])
+        self.assertEqual(sorted(installing_jobs(EXAMPLE_CODEQL_WORKFLOW)), ["block", "partly", "spelled", "with", "without"])
         every_setting = [
             "its codeql-action/init step does not set trap-caching: false in its with",
             "its codeql-action/init step does not set dependency-caching: false in its with",
@@ -1788,7 +1798,7 @@ name: Example
         # In any letter case and with any ref (FU-36); and a uses: that the reader does not take as the action names it on a line of its own.
         self.assertEqual(codeql_cache_problems(bodies["spelled"]), every_setting)
         self.assertEqual(
-            codeql_cache_problems(bodies["folded"]),
+            codeql_cache_problems(bodies["block"]),
             ["it names CodeQL's init action outside a step that this test reads: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066"],
         )
 
@@ -1857,10 +1867,10 @@ name: Example
 
     def test_a_line_that_names_download_artifact_outside_a_step_that_the_checks_read_is_found(self) -> None:
         self.assertEqual(unchecked_download_lines(GUARDED_DOWNLOAD), [])
-        # A uses: written as a block scalar, which the reader does not take as the action, while GitHub runs it as one.
-        folded = GUARDED_DOWNLOAD.replace(DOWNLOAD_STEP, f"      - uses: >-\n          actions/download-artifact@{SHA}\n        with:\n          name: package\n")
-        self.assertEqual(download_problems(folded), {})
-        self.assertEqual(unchecked_download_lines(folded), [f"use: actions/download-artifact@{SHA}"])
+        # A uses: written as a literal block scalar, which the reader does not take as the action, while GitHub runs it as one.
+        block = GUARDED_DOWNLOAD.replace(DOWNLOAD_STEP, f"      - uses: |-\n          actions/download-artifact@{SHA}\n        with:\n          name: package\n")
+        self.assertEqual(download_problems(block), {})
+        self.assertEqual(unchecked_download_lines(block), [f"use: actions/download-artifact@{SHA}"])
         # Anywhere else but in a comment, in the workflow or in a job.
         elsewhere = inserted(
             inserted(GUARDED_DOWNLOAD, PLACES["workflow"], "env:\n  STEP: Actions/Download-Artifact # the one to use\n"),
@@ -1909,6 +1919,11 @@ name: Example
             "a colon that YAML reads as a key's": inserted(GUARDED_DOWNLOAD, PLACES["job"], "    name: a: b\n"),
             "a list at the indentation of its key": GUARDED_DOWNLOAD.replace("    needs: build\n", "    needs:\n    - build\n"),
             "steps at the indentation of their key": compact_steps(GUARDED_DOWNLOAD),
+            # YAML joins the lines of a folded block scalar into one: the guard's "exit 1" would become arguments of the line before it.
+            "a folded block scalar (>)": GUARDED_DOWNLOAD.replace("        run: |\n", "        run: >\n"),
+            "a folded block scalar (>-)": GUARDED_DOWNLOAD.replace("        run: |\n", "        run: >-\n"),
+            "a folded block scalar (>+)": GUARDED_DOWNLOAD.replace("        run: |\n", "        run: >+\n"),
+            "a uses: as a folded block scalar": GUARDED_DOWNLOAD.replace(DOWNLOAD_STEP, f"      - uses: >-\n          actions/download-artifact@{SHA}\n        with:\n"),
         }
         # A character that YAML parsers take as a line break ends the guard's script, and the text after it becomes a key of its step.
         for separator in ("\r", "\x85", "\u2028", "\u2029"):
@@ -1926,6 +1941,13 @@ name: Example
                         check(text)
         with self.subTest("a matrix value from an expression"), self.assertRaises(ReadError):
             matrix_values("test", job_bodies("jobs:\n  test:\n    strategy:\n      matrix:\n        part: ${{ fromJSON(vars.PARTS) }}\n")["test"], "part")
+
+    def test_step_script_refuses_a_folded_script_and_reads_a_literal_one(self) -> None:
+        # The reader refuses a folded block scalar first; step_script refuses it too, for lines that did not pass through the reader.
+        for indicator in (">", ">-", ">+"):
+            with self.subTest(indicator), self.assertRaises(ReadError):
+                step_script(["      - name: Guard", f"        run: {indicator}", '          echo "stop"', "          exit 1"])
+        self.assertEqual(step_script(["      - name: Guard", "        run: |-", '          echo "stop"', "          exit 1"]), ['echo "stop"', "exit 1"])
 
     def test_the_reader_reads_line_ends_of_a_carriage_return_and_a_line_feed_as_line_feeds(self) -> None:
         crlf = GUARDED_DOWNLOAD.replace("\n", "\r\n")
