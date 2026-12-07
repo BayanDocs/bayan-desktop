@@ -1898,11 +1898,11 @@ name: Example
             "a tab": inserted(GUARDED_DOWNLOAD, PLACES["job"], "    timeout-minutes:\t5\n"),
             "a tab as indentation": inserted(GUARDED_DOWNLOAD, PLACES["job"], "\t\ttimeout-minutes: 5\n"),
             "a control character (escape)": inserted(GUARDED_DOWNLOAD, PLACES["job"], "    name: a \x1b[8mb\n"),
-            "a format character (zero width space)": inserted(GUARDED_DOWNLOAD, PLACES["job"], "    time​out-minutes: 5\n"),
-            "a format character (right-to-left override)": inserted(GUARDED_DOWNLOAD, PLACES["job"], "    # a ‮b\n"),
-            "a format character (byte order mark)": "﻿" + GUARDED_DOWNLOAD,
-            "a space other than ASCII's (no-break space)": inserted(GUARDED_DOWNLOAD, PLACES["job"], "    name: a\n"),
-            "a space other than ASCII's (ideographic space)": inserted(GUARDED_DOWNLOAD, PLACES["job"], "  　name: a\n"),
+            "a format character (zero width space)": inserted(GUARDED_DOWNLOAD, PLACES["job"], "    time\u200bout-minutes: 5\n"),
+            "a format character (right-to-left override)": inserted(GUARDED_DOWNLOAD, PLACES["job"], "    # a \u202eb\n"),
+            "a format character (byte order mark)": "\ufeff" + GUARDED_DOWNLOAD,
+            "a space other than ASCII's (no-break space)": inserted(GUARDED_DOWNLOAD, PLACES["job"], "    name:\u00a0a\n"),
+            "a space other than ASCII's (ideographic space)": inserted(GUARDED_DOWNLOAD, PLACES["job"], "  \u3000name: a\n"),
             "an escape in a double-quoted value": inserted(GUARDED_DOWNLOAD, PLACES["job"], '    name: "a\\x62"\n'),
             "a value continued on the next line": inserted(GUARDED_DOWNLOAD, PLACES["job"], "    name: a\n      b\n"),
             "a list continued on the next line": GUARDED_DOWNLOAD.replace("    needs: build\n", "    needs: [build,\n      other]\n"),
@@ -1911,7 +1911,7 @@ name: Example
             "steps at the indentation of their key": compact_steps(GUARDED_DOWNLOAD),
         }
         # A character that YAML parsers take as a line break ends the guard's script, and the text after it becomes a key of its step.
-        for separator in ("\r", "\x85", " ", " "):
+        for separator in ("\r", "\x85", "\u2028", "\u2029"):
             unreadable[f"a key after U+{ord(separator):04X} at the end of the guard's last line"] = GUARDED_DOWNLOAD.replace(
                 guard_end, guard_end[:-1] + separator + "        if: ${{ false }}\n"
             )
