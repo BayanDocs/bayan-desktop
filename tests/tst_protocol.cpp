@@ -724,7 +724,6 @@ void TestProtocol::inputPayloadsHaveTheProtocolsShape() {
   QVERIFY(key.value(u"repeat"_s).toBool() && !key.value(u"composing"_s).toBool());
 
   const QJsonObject pointer = pointerPayload(
-      // NOLINTNEXTLINE(readability-trailing-comma): clang-tidy 23 takes the comma after the empty {} for a trailing comma of that list.
       {.kind = PointerKind::Up, .position = QPointF(1.5, 2), .button = 2, .clicks = 2, .modifiers = {}, .pointerType = PointerType::Pen});
   QCOMPARE(pointer.value(u"kind"_s).toString(), u"up"_s);
   QCOMPARE(pointer.value(u"x"_s).toDouble(), 1.5);
