@@ -216,7 +216,7 @@ jobs:
     runs-on: ubuntu-24.04
     # A container from the base image of deps/ubuntu-packages.lock (tests/ubuntu-packages/test_lock.py keeps them equal), as in ci.yml's Linux jobs.
     container:
-      image: docker.io/library/buildpack-deps:noble-scm@sha256:0f0bbda28bd5dfb36cf03fec38f05de01899ac76c68bfa68bd39dd40a49f9861 # created 2026-11-12T00:17:04Z
+      image: docker.io/library/buildpack-deps:noble-scm@sha256:d7b746095ec84f1113d5015af81d200d0cd383fa70b65417fb088f3e70f68377 # created 2026-12-16T03:25:44Z
     timeout-minutes: 45
     permissions:
       contents: read # check out the repository
