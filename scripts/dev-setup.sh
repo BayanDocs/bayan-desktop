@@ -8,7 +8,7 @@
 #
 # Usage: scripts/dev-setup.sh [--link-dir DIR] [--no-qt]
 #   --link-dir DIR  also link the tools into DIR, a directory you put on PATH yourself (avoid /usr/local/bin on shared machines: CMake 4 refuses projects that declare cmake_minimum_required below 3.5)
-#   --no-qt         do not install Qt (for example when you installed Qt 6.12.0 yourself; point CMAKE_PREFIX_PATH at it)
+#   --no-qt         do not install Qt (for example when you installed Qt 6.12.1 yourself; point CMAKE_PREFIX_PATH at it)
 # Environment: BAYAN_TOOLS_DIR (where to install; default ~/.local/share/bayandocs/desktop-tools), BAYAN_QT_DIR (an existing Qt installation to use if it has the pinned version), PYTHON (Python 3.11 or newer).
 set -euo pipefail
 
