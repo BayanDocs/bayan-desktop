@@ -1,62 +1,64 @@
 # Build and lint tools for bayan-desktop, installed with `pip install --require-hashes --only-binary :all:` by scripts/dev-setup.sh (locally, in cloud sessions and in CI).
 # Every version is pinned exactly and was at least 24 hours old when pinned (ADR-0017). Publish dates on PyPI:
-#   cmake 4.4.4 (2026-10-04), ninja 1.13.2 (2026-08-30),
-#   clang-format 23.1.4 (2026-11-04), clang-tidy 23.1.4 (2026-10-26; the newest clang-tidy, so clang-format is kept on the same LLVM release rather than on its 23.1.5 of 2026-11-04).
+#   cmake 4.5.1 (2026-12-01), ninja 1.13.2 (2026-08-30),
+#   clang-format 23.1.8 (2026-12-16), clang-tidy 23.1.8 (2026-12-21).
 # Update only in the monthly dependency session. Regenerate the hashes (all platforms, any CPython 3.11 or newer) with uv, using a cutoff at least 24 hours in the past:
-#   printf 'cmake==4.4.4\nninja==1.13.2\nclang-format==23.1.4\nclang-tidy==23.1.4\n' | uv pip compile -q --universal --python-version 3.11 --only-binary :all: --generate-hashes --exclude-newer 2026-11-13T09:36:00Z --no-header --no-annotate - -o deps/requirements-tools.txt
+#   printf 'cmake==4.5.1\nninja==1.13.2\nclang-format==23.1.8\nclang-tidy==23.1.8\n' | uv pip compile -q --universal --python-version 3.11 --only-binary :all: --generate-hashes --exclude-newer 2026-12-23T11:50:05Z --no-header --no-annotate - -o deps/requirements-tools.txt
 # then put this comment block back at the top.
-clang-format==23.1.4 \
-    --hash=sha256:056a857eecd849c9ebf5ceab3145bc07dccd6afc73c32999f31e5a2c1f916457 \
-    --hash=sha256:064e8478b9a1d46144ee5fe646f56c4c023cccbfa32fbfc6a4776bdaab7ecf51 \
-    --hash=sha256:0fc3f21127a01ef0389e40911369131ba47b388949c7e7072f6c08ddb5df4ce3 \
-    --hash=sha256:0fec4dcb7de29469d29deef39f4818a88ea230d6019870927e9235ce8f7b06bb \
-    --hash=sha256:18e00e707633ed86381965cbf55d2c59e03f4ff70a9520c2641d5d734bf47557 \
-    --hash=sha256:21e791080d24119304ba8cc32571f96aa46c11e21f46ddf656c97ad34a08f945 \
-    --hash=sha256:3dfc7f0e79dcda207d273e0ab32c4ae23be29517b5fa9efd7b9a1b6a6705b30b \
-    --hash=sha256:4c07c7da503bf91fb76f1d34d6902babd8dec6d92f1e71075641b49e548779df \
-    --hash=sha256:5631f9c3f975e6a1a17ef29ca61fce63a2f4f04b1d669dbb632cbf602036c33c \
-    --hash=sha256:5917a5aa70512c14a2f90c9571d0519680a2cb4f0aadc03e0e5c6d00311ecdf0 \
-    --hash=sha256:5bea67b7dc3595ca2cd48d248ce3055e9543f1e2a96c4de9d6fec68d5eafb6ef \
-    --hash=sha256:67fac45d8b5cfecf60bb25d83e479ad110efdbd7e8fda41042a808053ca20481 \
-    --hash=sha256:8ac329c24f0ba85fb28f574cfa6b579359f804289dfa6a9a95673d291288f56c \
-    --hash=sha256:a105b87d519047a4182921413f05282f627de3a07603ff45bfdb8d5c0911ecd5 \
-    --hash=sha256:bd372a6c247c22b5d7a5a748aa66b88476aec946bd8e644f8a68b990c90714a8 \
-    --hash=sha256:c5f52900e6d660e872a25c34f90a6ce3bef69d649957742cbb998fdef34382a5 \
-    --hash=sha256:cef37c9b8516bacc7ce45ef7d5794c1aa7943707eb7277e7bb648f46b745d303 \
-    --hash=sha256:d0776a59763da11b9b952869efa2b7a757d2397fc437e29d6ab77f3d474d3535
-clang-tidy==23.1.4 \
-    --hash=sha256:08e977575e9f800c1c806f2001a3cdfd01323491aec05e86dd24be9a5c2585f4 \
-    --hash=sha256:16be65b3396d096826cda8b94e7734913b4e2ffe0053fac6b8ccb2efc8d68cb1 \
-    --hash=sha256:6bb31e4f319ecbe14acb75f23c3050d0f1d4b1d92ea1c66091bc76e4eac2c1ac \
-    --hash=sha256:71ec19e17c485cdb1d80f9c631f525b0b0e5f8a0429f164df75b3869ae61ab44 \
-    --hash=sha256:7c34a8ec573e747412a15a4fea3cd65221b03b2da9a6462f17cbc8bfd47dc7fb \
-    --hash=sha256:8107e05930f53dc477dbb5fb8108d7c10464176fc95d3e58f4ee7317887aed59 \
-    --hash=sha256:84b9021905a851948c7f0735baea4d00a7fffd87437bdd106a339e76f6cd7b13 \
-    --hash=sha256:87596cd77dedfdea23ced1d13e57e869dcaee99745bfe942796196da3c197671 \
-    --hash=sha256:8d20ac0cf4dbed1526493e02316796bffc075e05e393519e953261909ba2c8e6 \
-    --hash=sha256:900276dcb577ed8cb411958efc64feb1ba7334e3c9e70ea5d2e6b5c29aa5335f \
-    --hash=sha256:c25f8689d48e6f7909f12a17f6019e572970836e1a6570f8a1f70d84008e5db7 \
-    --hash=sha256:f428092411271394559c70f7bed218e20409bbd2ee16d0c4cc93f7c6361a595a
-cmake==4.4.4 \
-    --hash=sha256:02e9599cba932b386dc5c7e29db5dbda0610d13263798ff1521298c18014357d \
-    --hash=sha256:3c3f40c4656ec1ad1b873dd502bb31b3bba75295ae66b2623e515f2931eddbcb \
-    --hash=sha256:45a5c5e058e1e456f8da99e8bb83c98df079f385afd0bbea222a7eab6fdc1a8f \
-    --hash=sha256:6b914a7d9492d6134d43d484500cacd3a70466f6e31fcaf5145cf87128c28114 \
-    --hash=sha256:7b4a9c0d8146691d91b094633e4cd4f0cc4cdb8e04db0e8d805056db064396e0 \
-    --hash=sha256:883962a72b1b3a16ff445427f24c8caca9797dd9e563bbe208cbcd89e877f9d3 \
-    --hash=sha256:959fdcb277c63180928fe2c388063aa26dcfa1968033f7904eed1948ed44283b \
-    --hash=sha256:9ca4d839ced82f92b69319f50a65addf3051fae5d34464d9ac5b0296aba6ccb3 \
-    --hash=sha256:a3b4d4a35ba69360e630d2ce33020f42a61e09af28fe81122697989d11be8b39 \
-    --hash=sha256:ad8e0a38b5707e27882701146bdfffecacd80e7703fa0fc36c77528518d545af \
-    --hash=sha256:b3029f586853e01ddf2824c1ff124a1c5284f8ae897994758e9c4eeb45903b58 \
-    --hash=sha256:b4ed2c1a8f9c90e37a1f3095f7ed94979ebf3f94d0e90e63d50f4e72d419773a \
-    --hash=sha256:c7def2c08d9d0d31bab239209946e45a97520518ae63c0401772206f28b81523 \
-    --hash=sha256:d25e1d6baad137ddf21e576bf5296cd941bdd0da85baedbf78f673261fd2fca3 \
-    --hash=sha256:e2d98233f16b5d6b9d4673a0a724ce801fc413811befb8f0b008cbffb7a2ad63 \
-    --hash=sha256:eb0ff21b4309828f8fc0f0542022768f24b15aa1af3284e16c1eb01cdbe7d3e5 \
-    --hash=sha256:ed50c732a82ac04f6e5606a0677ddfb49dda9ee130f9d4163c5df217e478417e \
-    --hash=sha256:f337d18e33b116cabae9a7a8ff423fc0bc3f389da0acefeb724e1397128dcc34 \
-    --hash=sha256:f773a0544c66370408f451acd487c2c643b0dfebb48c5d64f3638bc1bb820238
+clang-format==23.1.8 \
+    --hash=sha256:295ee5bbfbf2b6f7746656a424d78fbe9131bcd66939c686b4c0fdf790d618f5 \
+    --hash=sha256:3d78c191de383c77c5e43d7405e15a2851220a1e2b99fb8626033612556d35f7 \
+    --hash=sha256:406068d5d7cc02169060700c117a98b07101bf6df4df50be6c4e62eb8c6aa71a \
+    --hash=sha256:42559931389ffdc7b67572b595df30bb61f0fe8abbf20bb68907c96eaded415d \
+    --hash=sha256:480b0a2f6b22447251f38faedced87cb9f6fdbcfaec0b5aa692e27ed27740e1d \
+    --hash=sha256:5ef7c39c22b781e92e827d477996e8d6261f851f95dbfbd9b97357fb1c58741d \
+    --hash=sha256:761bab0878aaad2095ff7b54aff72a93cdb92ae51182ea295fe051a797063ab9 \
+    --hash=sha256:7b3be8a1d3877140e942410ce1b9543b5184db19370664154db083c802c4df44 \
+    --hash=sha256:83605a6511a2ff222ef54b08b9fc685727397c62acb3d81dd9cfaeed1acfb693 \
+    --hash=sha256:8b1bd18f36942ff4334d887f4e3e3a6935f886f6f3547501ccde49c7cc474fc0 \
+    --hash=sha256:8d76c4eeb44bcf671ac84179e034b09d7b6d4d54d96762054693a747bf01ed00 \
+    --hash=sha256:8edc6992d41108f88eb6335bd59c5dd3a37d98ad413d40a775b835ca1bf90ce0 \
+    --hash=sha256:8f912182488d04f6842277d8118c69071ae438c1cab227d83aa8f20b30648110 \
+    --hash=sha256:ada3873a68da6f65e04727427c3bf3e4f46f5f22954716f1cf3b15ebfd58a321 \
+    --hash=sha256:b4a71d1ac4d2b3e8b0cb3690bd3cf032cb8ef8ffc63b8fa55ad8904f7d76c6ec \
+    --hash=sha256:bbac8afb5fa4fcbda3cac625143fb45d0af3288c0c8b88412797a34f1da9aad7 \
+    --hash=sha256:bca0bc72c0f8bceac58ad9ca8e2e9cb528712990998407f92492a8f1f5d7891f \
+    --hash=sha256:c19d177badee30701cdfc7d943102a806bf8455bd5061efda2082f68752ef843 \
+    --hash=sha256:d2cf4a9b154dbd47f7524b534e2886a1e4b51f098257aac90a6e859155f08e83 \
+    --hash=sha256:ebd4830a8c4c635ba2393be94d0c2dfe0e37865244489ca3e6d358c49dd8c95d
+clang-tidy==23.1.8 \
+    --hash=sha256:190e514cf9c4bb463200a91c829a9b0066108b776d9e719828d156c842ac0a55 \
+    --hash=sha256:3c7e6700872a0b74ac9a5f4ef3bc5eb010f78248c119a10dbe773522d6026a85 \
+    --hash=sha256:494ceeb9d66be5b2ecb16028ef822341fe06eae3c6549024962eed6cbde8a2bb \
+    --hash=sha256:7528bbdae8f534f24fa5c5e0f4443773593de6049bf429944e26b37859ca414f \
+    --hash=sha256:a0a30616c87a84bbb0409ca5366feb0cb2c2fc205e48d025fcdca2ebcec719fd \
+    --hash=sha256:a60e986671f5033549f316f6355463ca69df5ea13788cc3276957d5a82e25b3b \
+    --hash=sha256:ba82f79c85fe3ee29868af9e456ca86db1008a7456732d96b41c779616323800 \
+    --hash=sha256:d16f6fce21253a8794c0a4b9ac60eb79b60ede5c4386d5b5f853c9fb2ebab61f \
+    --hash=sha256:ea206e4bfae409d8a66974b21091569d56407aa37ed7301b187143a2d99a0958 \
+    --hash=sha256:f4e0e7dcf135b3ef753f4e473d54e093a16b2ea9f841bc5c841a61a343ab6f32 \
+    --hash=sha256:f840527954e358b9f3cbf1aa65d6bf7c6c29e621f439e6143e5155e70049baf0 \
+    --hash=sha256:ff0670e43cca7ef4d8314442e9907ff494ea23916d90fff78c354d320c86fdd3
+cmake==4.5.1 \
+    --hash=sha256:01854c444de79634a0d7fc98d70fb6a06a9d42bee316efb09623fe35f2b9fa83 \
+    --hash=sha256:0186dbbe478778bf84be5285ae3ed7efdf16cd7956aa10b150b52d3d3846c853 \
+    --hash=sha256:05f9049726eea26e73392069898c454035e0e27b81a0b17bbaab92250e38fe08 \
+    --hash=sha256:0ed06e4d5cee956328663a33ad6b76f0ec36a8df611dba8b212c282776263fdb \
+    --hash=sha256:2d1518d3aac102c96d9c6f7f8fc694f8ce56b9e9820f4da6727a05327ccafc84 \
+    --hash=sha256:2fc5127205ba74ca3d2dfac31e9ad55ea51a71654d665bba7f9bda9eb8f17c47 \
+    --hash=sha256:35fca0d451c5891ace05fd5dcbf0ddf82192d3ab264fb27339601fb5de6552c6 \
+    --hash=sha256:4e7666a44cd06527f104d6c6d2619cb96ba3d78771763d0f10301ccb95a2293e \
+    --hash=sha256:55ab6f654bf2c1f2606ff63c4d8bb2a9dfd1e8a02e584beef3dfb5378b5e1d48 \
+    --hash=sha256:575e8fe09baae445af1739971974dc8cb2aa0a9ead3f75422104ae613d4eafd2 \
+    --hash=sha256:5eedbef10836b92d982eaee0722211a7044780224c98069adda0c9dc136a86fc \
+    --hash=sha256:6254189b778313382cc47450733602c4d9865e618a643a675277ac94f62fc300 \
+    --hash=sha256:63c1909b9b4e10e7452c4f245149d4071d2c82777a956e9f79a00f13c09e9986 \
+    --hash=sha256:a6183dc25bcdf2a686caf49e81a7ec2edc92ba408070f1549a3e927a6e8fb5c7 \
+    --hash=sha256:b2b5736eb13eb0fc4720cab400a31b03dfe23d2af3270acc3feffac200fa19c2 \
+    --hash=sha256:bc7ce2d6518005ee22f4835c837514c16b4d37843c0d847a4d98c34b3cb0cff7 \
+    --hash=sha256:bfff7ae4223c8f26c21de6339f094e82d7174f37d42a4e69ff9d5e6a2e86c929 \
+    --hash=sha256:c5ea20d2ded16b386afa091342555d52227298a392ff7b5cdef3efefc803ed90 \
+    --hash=sha256:fd34cff601237196e9354adec94db05db73cecb4a0edd6d0574b58361e3b75c5
 ninja==1.13.2 \
     --hash=sha256:09de9ab04f7352f51570c73fd4913acb1e6c24be0a72cd8b80243d4d3ed04925 \
     --hash=sha256:0e083700470c02ca154a855ae6d692d03564f5064cae52e113896f9ccc078418 \
