@@ -24,23 +24,29 @@ own, which only the run of that matrix value sets), never by a name or a pattern
 downloads every artifact of the run when it is given an empty ID, so the consuming job's first step stops it unless the ID is a number.
 That first step is a guard, as is the first step of a required check that needs a job that unpacks the cache, and nothing may skip a
 guard, let its job go on after it failed or make it run something else than its script: no if:, continue-on-error: or shell: on it, no
-continue-on-error: on its job, no defaults: run: shell: of the job or the workflow, and no BASH_ENV or SHELLOPTS in an env: that reaches it
-(bash runs the file that BASH_ENV names before the script, and SHELLOPTS=noexec makes it read the script without running it), nor an env:
-from an expression, whose variables this test cannot see. GitHub finds an action's owner and repository whatever their letter case, so
-the actions are recognised in any letter case and with any ref; a download whose ref is not a full commit SHA fails, and so does a line
-that names download-artifact outside a step that the test checks. .github/supply-chain/test_shared_workflows.py, the same in all five
-BayanDocs repositories, checks the shared workflows (codeql.yml and scorecard.yml) in the same way, and their SARIF files and CodeQL caches.
+continue-on-error: on its job, no defaults: run: shell: of the job or the workflow, and no BASH_ENV or SHELLOPTS, in any letter case, in an
+env: that reaches it (bash runs the file that BASH_ENV names before the script, and SHELLOPTS=noexec makes it read the script without
+running it; Windows reads the names of environment variables in any letter case), nor an env: from an expression, whose variables this
+test cannot see. GitHub finds an action's owner and repository whatever their letter case, so the actions are recognised in any letter
+case and with any ref, and the runner hands an action its inputs (with:) by their names in upper case, so the test reads them in any letter
+case (FU-41); a download whose ref is not a full commit SHA fails, and so does a line that names download-artifact outside a step that the
+test checks. Every step's uses: names an action of a GitHub repository as <owner>/<repository>[/<path>]@<ref>, with one / between its
+parts, none of them . or .., and a repository whose name does not end in .git, the one form in which the checks recognise an action: never a
+local action (./, .\\ or $/) or a Docker image (docker://), inside which no check looks, nor another spelling that GitHub runs as an action
+that the checks would not recognise; and no job calls another workflow (a uses: of the job's own), whose steps no check reads (FU-41).
+.github/supply-chain/test_shared_workflows.py, the same in all five BayanDocs repositories, checks the shared workflows (codeql.yml and
+scorecard.yml) in the same way, and their SARIF files and CodeQL caches.
 
 The workflows are read as text, with the Python standard library only, by a reader of the plain layout that they use: two spaces per
 level, "key: value", lists as "[a, b]" or "- a" below their key, literal block scalars ("|"), "{}", plain and quoted values, comments.
 It fails closed: it raises ReadError on every line outside a literal block scalar that is not in that layout (a quoted or explicit key, a
 space before a key's colon, a flow mapping other than "{}", an anchor, an alias, a tag, a merge key, a folded block scalar (">"), whose
 lines YAML joins into one, a value or list continued on the next line, an escape in a double-quoted value, a colon that YAML reads as a
-key's, a list at the indentation of its key), and, anywhere, on a character
-that YAML parsers may read as a line break or that does not show: every control character but the line feed (a tab, or a carriage return
-that does not end a line), every format character, the line and paragraph separators, and every space but ASCII's. So a workflow that it
-would misread fails the test instead of passing unchecked. Each check is also tested on a broken example, so that a check that can no
-longer fail is noticed. Environment: BAYAN_SOURCE_DIR (the repository; by default the one this file is in).
+key's, a list at the indentation of its key), on a key that its mapping already has, in any letter case, which GitHub refuses too (FU-41),
+and, anywhere, on a character that YAML parsers may read as a line break or that does not show: every control character but the line feed
+(a tab, or a carriage return that does not end a line), every format character, the line and paragraph separators, and every space but
+ASCII's. So a workflow that it would misread fails the test instead of passing unchecked. Each check is also tested on a broken example, so
+that a check that can no longer fail is noticed. Environment: BAYAN_SOURCE_DIR (the repository; by default the one this file is in).
 """
 
 from __future__ import annotations
@@ -250,11 +256,14 @@ def workflow_lines(workflow: str) -> list[str]:
     """The lines of a workflow, a carriage return before a line feed removed, after checking that this reader reads every one of them as
     YAML parsers do: raises ReadError, naming the line, on a character that YAML parsers may read as a line break or that does not show, on
     a folded block scalar (whose lines YAML joins into one), on a list item at the indentation of the key whose value it is (which the
-    reader would not take as that value), and on a line outside a literal block scalar that is not blank, a comment, a key with a value
-    that this reader reads, or a list item."""
+    reader would not take as that value), on a key that its mapping already has, in any letter case (FU-41: GitHub refuses it too, in
+    actions/runner's TemplateReader.cs, "already defined", and the checks read the inputs of an action and the variables that change how a
+    guard runs in any letter case, so at most one of them may match), and on a line outside a literal block scalar that is not blank, a
+    comment, a key with a value that this reader reads, or a list item."""
     lines = workflow.replace("\r\n", "\n").split("\n")
     scalar_of = None  # the indent of the key whose block scalar the lines below belong to, while they do
     parent = None  # the indent of the last key whose value is below it, until the next line with content
+    keys: dict[int, set[str]] = {}  # the keys, in lower case, of each mapping that is open, by the indent of its keys
     for number, line in enumerate(lines, start=1):
         where = f"line {number}"
         for character in line:
@@ -271,6 +280,9 @@ def workflow_lines(workflow: str) -> list[str]:
         if parent is not None and indent == parent and rest.startswith("- "):
             raise ReadError(f"{where}: a list at the indentation of its key, which this reader does not read: {rest}")
         parent = None
+        # A line ends every mapping whose keys are indented deeper than it, and a list item the mapping of the item before it.
+        for deeper in [at for at in keys if at > indent]:
+            del keys[deeper]
         match = KEY_LINE.fullmatch(line)
         if match is None:
             if not rest.startswith("- "):
@@ -279,6 +291,10 @@ def workflow_lines(workflow: str) -> list[str]:
             continue
         value = match.group(4) or ""
         key_indent = len(match.group(1)) + len(match.group(2) or "")
+        mapping = keys.setdefault(key_indent, set())
+        if match.group(3).lower() in mapping:
+            raise ReadError(f"{where}: the key {match.group(3)} twice in one mapping, in any letter case, which GitHub refuses too")
+        mapping.add(match.group(3).lower())
         if FOLDED_SCALAR.fullmatch(value.rstrip()):
             raise ReadError(f"{where}: a folded block scalar, whose lines YAML joins into one: {value.strip()}")
         if BLOCK_SCALAR.fullmatch(value.rstrip()):
@@ -501,6 +517,14 @@ def step_mapping(step: list[str], key: str) -> dict[str, str]:
     return {} if entry is None else mapping_below(step, entry[0])
 
 
+def step_input(step: list[str], name: str) -> str | None:
+    """The input `name` (in lower case) that a step gives its action (below with:), found in any letter case, else None: the runner hands
+    each input to the action as the environment variable INPUT_<NAME>, the name in upper case (actions/runner,
+    src/Runner.Worker/Handlers/Handler.cs, AddInputsToEnvironment), so the action reads Name: as name: (FU-41). The reader refuses two keys
+    of a mapping that differ only in letter case, as GitHub does, so at most one input matches."""
+    return next((value for key, value in step_mapping(step, "with").items() if key.lower() == name), None)
+
+
 def step_script(step: list[str]) -> list[str]:
     """A step's script: the value of its run: key, or the lines of the literal block scalar below it, each trimmed; comment lines are left
     out. Raises ReadError for a folded block scalar, whose lines YAML joins into one, which the reader refuses too."""
@@ -612,7 +636,7 @@ JOB_CONTINUES = "it has continue-on-error:, with which a run can pass although t
 GUARD_IF = "its first step has an if: of its own, which can skip it"
 GUARD_CONTINUES = "its first step has continue-on-error:, with which the job goes on after the step failed"
 GUARD_SHELL = "its first step has a shell: of its own, which can run something else than its script"
-# The variables with which bash runs other code before a script, or reads it without running it.
+# The variables with which bash runs other code before a script, or reads it without running it, found in any letter case (sets_variable).
 SHELL_VARIABLES = {"BASH_ENV": "runs the file that it names before the script", "SHELLOPTS": "reads the script without running it (noexec)"}
 ENV_FROM_EXPRESSION = "an env: that reaches its first step comes from an expression, whose variables this reader cannot see"
 
@@ -628,6 +652,13 @@ def shell_variable_set(variable: str) -> str:
 def sets_key(lines: list[str], key: str) -> bool:
     """Whether any of `lines` is a key `key`, at any depth."""
     return any((entry := key_of(line)) is not None and entry[1] == key for line in lines)
+
+
+def sets_variable(lines: list[str], variable: str) -> bool:
+    """Whether any of `lines` is a key that names the environment variable `variable` (in upper case), in any letter case, at any depth:
+    Windows reads the names of environment variables in any letter case (actions/runner, src/Runner.Common/Util/VarUtil.cs,
+    EnvironmentVariableKeyComparer), so there bash_env: sets BASH_ENV; on Linux and macOS another letter case only refuses more (FU-41)."""
+    return any((entry := key_of(line)) is not None and entry[1].upper() == variable for line in lines)
 
 
 def setting_lines(body: list[str]) -> list[str]:
@@ -646,9 +677,9 @@ def guard_step_problems(workflow: str, body: list[str]) -> list[str]:
     """What can keep a job's first step, its guard, from stopping the job, apart from GitHub skipping the job: continue-on-error: on the
     job lets a run pass although the job failed; an if: of the step's own can skip it, and its continue-on-error: lets the job go on after
     it failed; a shell: of its own, or the job's or the workflow's defaults: run: shell:, can run something else than its script; and
-    BASH_ENV or SHELLOPTS in an env: that reaches it (the workflow's, or any in the job but an action's inputs: its own, its steps', its
-    container's) makes bash run other code first, or read the script without running it. An env: that reaches it and comes from an
-    expression (the workflow's, the job's, the step's or the container's) hides its variables from this reader."""
+    BASH_ENV or SHELLOPTS, in any letter case, in an env: that reaches it (the workflow's, or any in the job but an action's inputs: its
+    own, its steps', its container's) makes bash run other code first, or read the script without running it. An env: that reaches it and
+    comes from an expression (the workflow's, the job's, the step's or the container's) hides its variables from this reader."""
     problems = []
     keys = job_keys(body)
     if "continue-on-error" in keys:
@@ -663,7 +694,7 @@ def guard_step_problems(workflow: str, body: list[str]) -> list[str]:
     env_value, env_below = top.get("env", (None, []))
     workflow_env = [line for line in env_below if indent_of(line) == indent_of(env_below[0])]
     settings = setting_lines(body)
-    problems += [shell_variable_set(variable) for variable in SHELL_VARIABLES if sets_key(workflow_env, variable) or sets_key(settings, variable)]
+    problems += [shell_variable_set(variable) for variable in SHELL_VARIABLES if sets_variable(workflow_env, variable) or sets_variable(settings, variable)]
     container = keys.get("container")
     envs = [
         env_value,
@@ -731,7 +762,9 @@ def codeql_cache_problems(body: list[str]) -> list[str]:
             continue
         recognised.update(range(start, end))
         for (mapping, key), value in CODEQL_NO_CACHE.items():
-            if step_mapping(step, mapping).get(key) != value:
+            # An input in any letter case, as the action reads it; a variable in its exact letter case, as Linux, where the job runs, reads it.
+            found = step_input(step, key) if mapping == "with" else step_mapping(step, mapping).get(key)
+            if found != value:
                 problems.append(f"its codeql-action/init step does not set {key}: {value} in its {mapping}")
     problems += [
         f"it names CodeQL's init action outside a step that this test reads: {line.strip()}"
@@ -847,9 +880,8 @@ def download_problems(workflow: str) -> dict[str, list[str]]:
             problems = result.setdefault(f"{job}, step {number}", [])
             if not FULL_SHA.fullmatch(ref):
                 problems.append(NOT_PINNED)
-            inputs = step_mapping(step, "with")
-            problems += [f"{reason} ({key}:)" for key, reason in REFUSED_INPUTS.items() if key in inputs]
-            ids = inputs.get("artifact-ids")
+            problems += [f"{reason} ({key}:)" for key, reason in REFUSED_INPUTS.items() if step_input(step, key) is not None]
+            ids = step_input(step, "artifact-ids")
             source = None if ids is None else needed_outputs(ids, job, body)
             if source is None:
                 problems.append(NO_IDS)
@@ -887,6 +919,55 @@ def unchecked_download_lines(workflow: str) -> list[str]:
                 checked.update(range(start, end))
         found += [f"{job}: {line.strip()}" for index, line in enumerate(body) if index not in checked and NAMES_DOWNLOAD.search(line)]
     return found
+
+
+# A step's uses: as a local action (./ and .\ name the checked-out files, $/ the workflow's own repository), as a Docker image, and in the
+# one form in which the checks recognise an action (action_ref), its name (owner, repository and path) captured (FU-41, as
+# .github/supply-chain/test_shared_workflows.py). GitHub runs docker:// (in lower case only) as a Docker image, ./, .\ and $/ as local
+# actions, and splits any other uses: at its @ and then at both / and \, leaving empty parts out (actions/runner,
+# src/Sdk/WorkflowParser/Conversion/WorkflowTemplateConverter.cs); the parts after the repository become the action's path, . and ..
+# included, which the runner joins to the action's folder without normalising it (src/Runner.Worker/ActionManager.cs). The check refuses
+# docker:// in any letter case, which only refuses more.
+LOCAL_ACTION = re.compile(r"\.[/\\]|\$/")
+DOCKER_IMAGE = re.compile(r"docker://", re.I)
+ACTION_FORM = re.compile(r"([A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)+)@[^\s@]+")
+
+
+def uses_problem(uses: str) -> str | None:
+    """Why a step's uses: is not an action in the form in which the checks recognise one (action_ref), if it is not: a local action or a
+    Docker image, inside which no check looks; another spelling than <owner>/<repository>[/<path>]@<ref> with one / between its parts
+    (by the runner's source, actions\\download-artifact@… runs download-artifact); a part that is . or .. (github/codeql-action/./init@…
+    runs CodeQL's init action, whose path codeql_cache_problems compares as written); or a repository whose name ends in .git, which the
+    checks do not take for the repository and whose resolution by GitHub nobody has shown."""
+    if LOCAL_ACTION.match(uses):
+        return "a local action, inside which no check looks"
+    if DOCKER_IMAGE.match(uses):
+        return "a Docker image, inside which no check looks"
+    form = ACTION_FORM.fullmatch(uses)
+    if form is None:
+        return "not <owner>/<repository>[/<path>]@<ref> with one / between its parts, the form in which the checks recognise an action"
+    parts = form.group(1).split("/")
+    if any(part in (".", "..") for part in parts):
+        return "a part . or .., which the runner keeps in the action's path, while the checks compare the path as written"
+    if parts[1].lower().endswith(".git"):
+        return "a repository whose name ends in .git, which the checks do not take for the repository"
+    return None
+
+
+def uses_problems(workflow: str) -> list[str]:
+    """Each job of a workflow that calls another workflow (a uses: of the job's own), whose steps no check reads, and each step whose uses:
+    uses_problem refuses (FU-41)."""
+    problems = []
+    for job, body in job_bodies(workflow).items():
+        called = job_keys(body).get("uses")
+        if called is not None:
+            problems.append(f"{job}: it calls the workflow {called[1]}, whose steps no check reads")
+        for number, step in enumerate(job_steps(body), start=1):
+            uses = step_keys(step).get("uses")
+            problem = None if uses is None else uses_problem(uses[1])
+            if uses is not None and problem is not None:
+                problems.append(f"{job}, step {number}: {uses[1]}: {problem}")
+    return problems
 
 
 # apt, its --snapshot option, or a snapshot ID such as 20261111T000000Z (for example a workflow variable that holds one).
@@ -1006,6 +1087,20 @@ class TheArtifacts(unittest.TestCase):
                 "scorecard.yml: upload, step 3",
             },
         )
+
+    def test_every_step_uses_an_action_in_the_form_that_the_checks_recognise_and_no_job_calls_another_workflow(self) -> None:
+        read = 0
+        for name, text in workflows().items():
+            with self.subTest(workflow=name):
+                self.assertEqual(uses_problems(text), [], f"{name}: a local action, a Docker image, an action in another spelling, or a call of another workflow")
+                # Every uses: of the workflow is a step's or a job's that the check read: one that it did not read fails here instead of
+                # passing unchecked.
+                bodies = list(job_bodies(text).values())
+                uses = sum("uses" in job_keys(body) for body in bodies) + sum("uses" in step_keys(step) for body in bodies for step in job_steps(body))
+                self.assertEqual(uses, len([line for line in workflow_lines(text) if re.match(r" *(?:- )?uses:", line)]))
+                read += uses
+        # If the reader stopped finding the steps' uses:, the check above would pass without checking anything.
+        self.assertGreater(read, 0)
 
 
 EXAMPLE_LOCK = """\
@@ -1400,9 +1495,14 @@ def example(text: str) -> str:
 
 def inserted(text: str, after: str, lines: str) -> str:
     """`text` with `lines` inserted after the one occurrence of `after`."""
-    if text.count(after) != 1:
-        raise AssertionError(f"not exactly one {after!r} in the example")
-    return text.replace(after, after + lines)
+    return replaced(text, after, after + lines)
+
+
+def replaced(text: str, old: str, new: str) -> str:
+    """`text` with the one occurrence of `old` replaced by `new`."""
+    if text.count(old) != 1:
+        raise AssertionError(f"not exactly one {old!r} in the example")
+    return text.replace(old, new)
 
 
 # Downloads, good and broken: the job names say what each one shows.
@@ -1622,7 +1722,18 @@ GUARD_BREAKS = (
     ("job", "    container:\n      image: ubuntu:24.04\n      env:\n        SHELLOPTS: noexec\n", shell_variable_set("SHELLOPTS")),
     ("workflow", "env: ${{ fromJSON(vars.ENVIRONMENT) }}\n", ENV_FROM_EXPRESSION),
     ("job", "    env: ${{ fromJSON(vars.ENVIRONMENT) }}\n", ENV_FROM_EXPRESSION),
+    # The variables in any letter case, because Windows reads the names of environment variables so (FU-41).
+    ("workflow", "env:\n  bash_env: /etc/hostname\n", shell_variable_set("BASH_ENV")),
+    ("job", "    env:\n      Shellopts: noexec\n", shell_variable_set("SHELLOPTS")),
+    ("env", "          Bash_Env: /etc/hostname\n", shell_variable_set("BASH_ENV")),
+    ("job", "    container:\n      image: ubuntu:24.04\n      env:\n        shellopts: noexec\n", shell_variable_set("SHELLOPTS")),
 )
+# A key twice in one mapping, which GitHub refuses too, also in another letter case (FU-41).
+TWICE = {
+    "a key twice": inserted(GUARDED_DOWNLOAD, PLACES["job"], "    needs: build\n"),
+    "an input twice, in another letter case": inserted(GUARDED_DOWNLOAD, "        with:\n", "          name: package\n          Name: package\n"),
+    "a variable twice, in another letter case": inserted(GUARDED_DOWNLOAD, "          ID: ${{ needs.build.outputs.artifact-id }}\n", "          id: '1'\n"),
+}
 
 
 def compact_steps(text: str) -> str:
@@ -1781,6 +1892,9 @@ name: Example
             ("env:\n  BASH_ENV: /etc/hostname\n", [shell_variable_set("BASH_ENV")]),
             ("env:\n  SHELLOPTS: noexec\n", [shell_variable_set("SHELLOPTS")]),
             ("env: ${{ fromJSON(vars.ENVIRONMENT) }}\n", [ENV_FROM_EXPRESSION]),
+            # In any letter case (FU-41).
+            ("env:\n  bash_env: /etc/hostname\n", [shell_variable_set("BASH_ENV")]),
+            ("env:\n  Shellopts: noexec\n", [shell_variable_set("SHELLOPTS")]),
         ):
             with self.subTest(settings):
                 self.assertEqual(unguarded_required_jobs(workflow.format(settings=settings), {"Guarded"}), {"guarded": expected})
@@ -1890,6 +2004,98 @@ name: Example
         harmless = inserted(harmless, "        with:\n", "          env: production\n          BASH_ENV: an input of the action\n")
         self.assertEqual(download_problems(harmless), {"use, step 2": []})
 
+    def test_the_inputs_of_an_action_are_read_in_any_letter_case(self) -> None:
+        # The runner hands each input to the action as INPUT_<NAME>, the name in upper case, so download-artifact reads these as its own
+        # inputs (FU-41).
+        for spelling, key in (("Name", "name"), ("PATTERN", "pattern"), ("GitHub-Token", "github-token"), ("Repository", "repository"), ("Run-ID", "run-id")):
+            with self.subTest(spelling):
+                text = inserted(GUARDED_DOWNLOAD, "        with:\n", f"          {spelling}: x\n")
+                self.assertEqual(download_problems(text), {"use, step 2": [f"{REFUSED_INPUTS[key]} ({key}:)"]})
+        # The inputs that the checks require, in another letter case, are the same inputs.
+        self.assertEqual(download_problems(replaced(GUARDED_DOWNLOAD, "          artifact-ids: ", "          Artifact-IDs: ")), {"use, step 2": []})
+        settings = "          trap-caching: false\n          dependency-caching: false\n      - uses: github/codeql-action/analyze"
+        spelled = replaced(EXAMPLE_CODEQL_WORKFLOW, settings, settings.replace("trap-caching", "Trap-Caching").replace("dependency-caching", "DEPENDENCY-CACHING"))
+        self.assertEqual(codeql_cache_problems(job_bodies(spelled)["with"]), [])
+        # A variable is read in its exact letter case, as Linux, where the job runs, reads it: in lower case it does not reach CodeQL there.
+        overlay = "          CODEQL_OVERLAY_DATABASE_MODE: none\n        with:\n          languages: c-cpp\n"
+        lower = replaced(EXAMPLE_CODEQL_WORKFLOW, overlay, overlay.replace("CODEQL_OVERLAY_DATABASE_MODE", "codeql_overlay_database_mode"))
+        self.assertEqual(codeql_cache_problems(job_bodies(lower)["with"]), ["its codeql-action/init step does not set CODEQL_OVERLAY_DATABASE_MODE: none in its env"])
+
+    def test_a_step_that_uses_a_local_action_a_docker_image_or_a_spelling_that_the_checks_do_not_recognise_is_found(self) -> None:
+        download = f"      - uses: actions/download-artifact@{SHA} # v8.0.2\n"
+        local = "a local action, inside which no check looks"
+        docker = "a Docker image, inside which no check looks"
+        form = "not <owner>/<repository>[/<path>]@<ref> with one / between its parts, the form in which the checks recognise an action"
+        dot_git = "a repository whose name ends in .git, which the checks do not take for the repository"
+        self.assertEqual(uses_problems(GUARDED_DOWNLOAD), [])
+        # GitHub finds an action's owner and repository in any letter case, and so do the checks.
+        self.assertEqual(uses_problems(replaced(GUARDED_DOWNLOAD, download, f"      - uses: Actions/Download-Artifact@{SHA}\n")), [])
+        for uses, problem in (
+            ("./.github/actions/download", local),
+            (".\\.github\\actions\\download", local),
+            ("$/.github/actions/download", local),
+            ("docker://docker.io/library/alpine:3.22", docker),
+            ("DOCKER://docker.io/library/alpine:3.22", docker),
+            # By the runner's source, GitHub takes \ for / and leaves empty parts out, so each of these runs download-artifact.
+            (f"actions\\download-artifact@{SHA}", form),
+            (f"actions//download-artifact@{SHA}", form),
+            (f"/actions/download-artifact@{SHA}", form),
+            (f"actions/download-artifact/@{SHA}", form),
+            ("actions/download-artifact", form),
+            # A repository whose name ends in .git, which the checks do not take for the repository.
+            (f"actions/download-artifact.git@{SHA}", dot_git),
+            (f"actions/download-artifact.GIT@{SHA}", dot_git),
+        ):
+            with self.subTest(uses):
+                self.assertEqual(uses_problems(replaced(GUARDED_DOWNLOAD, download, f"      - uses: {uses}\n")), [f"use, step 2: {uses}: {problem}"])
+        # A local action that downloads an artifact by its name passes every other check: none of them looks inside it.
+        by_name = replaced(
+            GUARDED_DOWNLOAD,
+            download + "        with:\n          artifact-ids: ${{ needs.build.outputs.artifact-id }}\n",
+            "      - uses: ./.github/actions/download\n        with:\n          name: package\n",
+        )
+        self.assertEqual((download_problems(by_name), unchecked_download_lines(by_name)), ({}, []))
+        self.assertEqual(uses_problems(by_name), [f"use, step 2: ./.github/actions/download: {local}"])
+        # A uses: written as a literal block scalar, which GitHub reads as the action on its line.
+        block = replaced(GUARDED_DOWNLOAD, download, f"      - uses: |-\n          actions/download-artifact@{SHA}\n")
+        self.assertEqual(uses_problems(block), [f"use, step 2: |-: {form}"])
+
+    def test_a_part_of_an_actions_path_that_is_a_dot_and_a_job_that_calls_another_workflow_are_found(self) -> None:
+        # The runner keeps . and .. in an action's path and joins it to the action's folder unnormalised, so each of these runs CodeQL's init
+        # action, which the check of CodeQL's caches finds only by its path as written: two of them pass it.
+        dots = "a part . or .., which the runner keeps in the action's path, while the checks compare the path as written"
+        installing = (
+            "name: Example\njobs:\n  analysis:\n    runs-on: ubuntu-24.04\n    steps:\n"
+            '      - run: sh scripts/ubuntu-packages.sh install deps/ubuntu-packages.lock "$RUNNER_TEMP/ubuntu-packages"\n'
+            "      - uses: {}\n        with:\n          languages: c-cpp\n"
+        )
+        for path, cache_problems in (
+            ("./init", []),
+            ("init/.", [f"it names CodeQL's init action outside a step that this test reads: - uses: github/codeql-action/init/.@{SHA}"]),
+            ("analyze/../init", []),
+        ):
+            uses = f"github/codeql-action/{path}@{SHA}"
+            with self.subTest(uses):
+                text = installing.format(uses)
+                self.assertEqual(codeql_cache_problems(job_bodies(text)["analysis"]), cache_problems)
+                self.assertEqual(uses_problems(text), [f"analysis, step 2: {uses}: {dots}"])
+        # Parts that only begin with a dot are names like any other.
+        self.assertEqual(uses_problems(installing.format(f"github/codeql-action/.github/init@{SHA}")), [])
+        # A job that calls another workflow passes every other check, whatever that workflow's steps do.
+        called = "name: Example\njobs:\n  called:\n    uses: ./.github/workflows/called.yml\n"
+        self.assertEqual((download_problems(called), unchecked_download_lines(called), installing_jobs(called), cache_jobs(called)), ({}, [], {}, {}))
+        self.assertEqual(uses_problems(called), ["called: it calls the workflow ./.github/workflows/called.yml, whose steps no check reads"])
+
+    def test_the_reader_refuses_a_key_twice_in_a_mapping_in_any_letter_case(self) -> None:
+        # GitHub refuses two keys of a mapping that differ only in letter case (actions/runner, TemplateReader.cs, "already defined"), and the
+        # checks read the inputs of an action and the variables that change how a guard runs in any letter case: at most one may match.
+        for what, text in TWICE.items():
+            with self.subTest(what), self.assertRaisesRegex(ReadError, r"^line \d+: the key (needs|Name|id) twice in one mapping"):
+                workflow_lines(text)
+        # The same key in different mappings: in two jobs, in two steps of a job, and in a step and its with:.
+        same_keys = "jobs:\n  a:\n    runs-on: x\n    steps:\n      - name: One\n        with:\n          name: one\n      - name: Two\n  b:\n    runs-on: y\n"
+        self.assertEqual(len(workflow_lines(same_keys)), 11)
+
     def test_the_reader_refuses_what_yaml_parsers_read_otherwise_or_what_shows_otherwise_than_it_is_read(self) -> None:
         guard_end = "              exit 1\n              ;;\n          esac\n"
         unreadable = {
@@ -1925,6 +2131,7 @@ name: Example
             "a folded block scalar (>-)": GUARDED_DOWNLOAD.replace("        run: |\n", "        run: >-\n"),
             "a folded block scalar (>+)": GUARDED_DOWNLOAD.replace("        run: |\n", "        run: >+\n"),
             "a uses: as a folded block scalar": GUARDED_DOWNLOAD.replace(DOWNLOAD_STEP, f"      - uses: >-\n          actions/download-artifact@{SHA}\n        with:\n"),
+            **TWICE,
         }
         # A character that YAML parsers take as a line break ends the guard's script, and the text after it becomes a key of its step.
         for separator in ("\r", "\x85", "\u2028", "\u2029"):
@@ -1937,7 +2144,7 @@ name: Example
                 with self.assertRaisesRegex(ReadError, r"^line \d+: "):
                     workflow_lines(text)
                 # Every check fails with it, instead of passing unchecked.
-                for check in (download_problems, unchecked_download_lines, installing_jobs, cache_jobs, lambda text: unguarded_required_jobs(text, {"x"})):
+                for check in (download_problems, unchecked_download_lines, uses_problems, installing_jobs, cache_jobs, lambda text: unguarded_required_jobs(text, {"x"})):
                     with self.assertRaises(ReadError):
                         check(text)
         with self.subTest("a matrix value from an expression"), self.assertRaises(ReadError):
