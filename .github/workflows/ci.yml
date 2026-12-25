@@ -147,8 +147,8 @@ jobs:
           # Every python3 and python on PATH, in order, until one is 3.11 or newer: on Windows python3 can be the Microsoft Store's placeholder,
           # and on macOS Apple's /usr/bin/python3 is 3.9. The later steps, scripts/dev-setup.sh included, use the one found here ($PYTHON).
           while IFS= read -r candidate; do
-            if "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
-              "$candidate" -c 'import platform, sys; print("Python", platform.python_version(), "at", sys.executable)'
+            if "$candidate" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+              "$candidate" -I -c 'import platform, sys; print("Python", platform.python_version(), "at", sys.executable)'
               echo "PYTHON=$candidate" >> "$GITHUB_ENV"
               exit 0
             fi
@@ -157,7 +157,7 @@ jobs:
           exit 1
       - name: The pinned Qt release is at least 24 hours old (ADR-0017 rule 4), checked before Qt is installed and its tools run in the build
         shell: bash
-        run: '"$PYTHON" scripts/check-qt-release-age.py'
+        run: '"$PYTHON" -I scripts/check-qt-release-age.py'
       - name: Install pinned tools and Qt
         shell: bash
         run: scripts/dev-setup.sh
@@ -233,8 +233,8 @@ jobs:
           # Every python3 and python on PATH, in order, until one is 3.11 or newer: on Windows python3 can be the Microsoft Store's placeholder,
           # and on macOS Apple's /usr/bin/python3 is 3.9. The later steps, scripts/dev-setup.sh included, use the one found here ($PYTHON).
           while IFS= read -r candidate; do
-            if "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
-              "$candidate" -c 'import platform, sys; print("Python", platform.python_version(), "at", sys.executable)'
+            if "$candidate" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+              "$candidate" -I -c 'import platform, sys; print("Python", platform.python_version(), "at", sys.executable)'
               echo "PYTHON=$candidate" >> "$GITHUB_ENV"
               exit 0
             fi
@@ -243,7 +243,7 @@ jobs:
           exit 1
       - name: The pinned Qt release is at least 24 hours old (ADR-0017 rule 4), checked before Qt is installed and its tools run in the build
         shell: bash
-        run: '"$PYTHON" scripts/check-qt-release-age.py'
+        run: '"$PYTHON" -I scripts/check-qt-release-age.py'
       - name: Install pinned tools and Qt
         id: tools
         shell: bash
@@ -281,8 +281,8 @@ jobs:
           # Every python3 and python on PATH, in order, until one is 3.11 or newer: on Windows python3 can be the Microsoft Store's placeholder,
           # and on macOS Apple's /usr/bin/python3 is 3.9. The later steps, scripts/dev-setup.sh included, use the one found here ($PYTHON).
           while IFS= read -r candidate; do
-            if "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
-              "$candidate" -c 'import platform, sys; print("Python", platform.python_version(), "at", sys.executable)'
+            if "$candidate" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+              "$candidate" -I -c 'import platform, sys; print("Python", platform.python_version(), "at", sys.executable)'
               echo "PYTHON=$candidate" >> "$GITHUB_ENV"
               exit 0
             fi
@@ -290,7 +290,7 @@ jobs:
           echo 'No Python 3.11 or newer on PATH' >&2
           exit 1
       - name: The pinned Qt release is at least 24 hours old (ADR-0017 rule 4), checked before Qt is installed and its tools run in the build
-        run: '"$PYTHON" scripts/check-qt-release-age.py'
+        run: '"$PYTHON" -I scripts/check-qt-release-age.py'
       - name: Install pinned tools and Qt
         run: scripts/dev-setup.sh
       - name: Build and test (including the headless smoke test)
@@ -324,8 +324,8 @@ jobs:
           # Every python3 and python on PATH, in order, until one is 3.11 or newer: on Windows python3 can be the Microsoft Store's placeholder,
           # and on macOS Apple's /usr/bin/python3 is 3.9. The later steps, scripts/dev-setup.sh included, use the one found here ($PYTHON).
           while IFS= read -r candidate; do
-            if "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
-              "$candidate" -c 'import platform, sys; print("Python", platform.python_version(), "at", sys.executable)'
+            if "$candidate" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+              "$candidate" -I -c 'import platform, sys; print("Python", platform.python_version(), "at", sys.executable)'
               echo "PYTHON=$candidate" >> "$GITHUB_ENV"
               exit 0
             fi
@@ -333,7 +333,7 @@ jobs:
           echo 'No Python 3.11 or newer on PATH' >&2
           exit 1
       - name: The pinned Qt release is at least 24 hours old (ADR-0017 rule 4), checked before Qt is installed and its tools run in the build
-        run: '"$PYTHON" scripts/check-qt-release-age.py'
+        run: '"$PYTHON" -I scripts/check-qt-release-age.py'
       - name: Install pinned tools and Qt
         run: scripts/dev-setup.sh
       - name: Build the bayan-core C SDK from the commit pinned in deps/bayan-core.json

@@ -263,7 +263,7 @@ jobs:
 
       - name: The pinned Qt release is at least 24 hours old (ADR-0017 rule 4), checked before Qt is installed and its tools run in the build
         shell: bash
-        run: python3 scripts/check-qt-release-age.py
+        run: python3 -I scripts/check-qt-release-age.py
 
       - name: Install pinned tools and Qt
         shell: bash

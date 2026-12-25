@@ -145,7 +145,7 @@ class InstallerTest(unittest.TestCase):
         pins = self.work / "qt.json"
         host = {"repository": REPOSITORY, "package": PACKAGE, "directory": "gcc_64", "archives": archives}
         pins.write_text(json.dumps({"qt": "6.12.0", "hosts": {"linux": host}}), encoding="utf-8")
-        command = [sys.executable, str(INSTALLER), "--prefix", str(self.prefix), "--cmake", CMAKE, "--pins", str(pins), "--host", "linux",
+        command = [sys.executable, "-I", str(INSTALLER), "--prefix", str(self.prefix), "--cmake", CMAKE, "--pins", str(pins), "--host", "linux",
                    "--index-base", url, "--archive-base", url, *extra]
         return subprocess.run(command, capture_output=True, text=True, check=False, env=INSTALLER_ENVIRONMENT)
 

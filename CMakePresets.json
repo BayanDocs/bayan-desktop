@@ -7,6 +7,9 @@
       "hidden": true,
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
+      "environment": {
+        "PYTHONSAFEPATH": "1"
+      },
       "cacheVariables": {
         "BAYAN_ENGINE": "stub",
         "BAYAN_WARNINGS_AS_ERRORS": "ON",
