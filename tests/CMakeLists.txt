@@ -150,7 +150,8 @@ set_tests_properties(install_qt PROPERTIES
 
 # The presets (CMakePresets.json, PY-ISOLATE): the hidden configure preset "base", which every other configure preset inherits, sets
 # PYTHONSAFEPATH=1, so that the Python that FindPython above starts with -c, in CMake's working folder, leaves that folder, the root of the
-# checkout when a preset runs there, off its module path; no preset sets the variable otherwise or keeps it from a build or test step.
+# checkout when a preset runs there, off its module path, if it is Python 3.11 or later (presets/test_presets.py names the limit); no preset
+# sets the variable otherwise or keeps it from a build or test step.
 add_test(NAME presets.python_safe_path COMMAND Python3::Interpreter -I "${CMAKE_CURRENT_SOURCE_DIR}/presets/test_presets.py")
 set_tests_properties(presets.python_safe_path PROPERTIES
   ENVIRONMENT "BAYAN_SOURCE_DIR=${PROJECT_SOURCE_DIR}"

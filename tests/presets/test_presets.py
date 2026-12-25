@@ -5,10 +5,14 @@ CTest (tests/CMakeLists.txt).
 CMake's FindPython, with which tests/CMakeLists.txt finds the Python of the tests, starts the interpreters that it finds with -c and without
 -I, in CMake's working folder, which is the root of the checkout when a preset runs there. Started so, Python puts that folder first on its
 module path, where a file named like one of Python's standard modules (sysconfig.py, re.py) would be imported in its place.
-PYTHONSAFEPATH=1 leaves the working folder off the path in Python 3.11 and later, the versions that FindPython accepts here; the probe with
-which it rejects an older interpreter imports only sys, which no file can stand in for. The hidden configure preset "base" sets it in its
-environment, which CMake sets while it configures and hands on to the build and test steps of the presets that use the configure preset
-(inheritConfigureEnvironment, true unless a preset says otherwise). JSON has no comments, so this test is where the reason is written down.
+PYTHONSAFEPATH=1 leaves the working folder off the path in Python 3.11 and later, the versions that FindPython accepts here. Older versions
+ignore the variable, and FindPython probes each interpreter that it finds with a -c program that imports sysconfig before it compares the
+version (in CMake 4.5.1, _python_validate_interpreter checks the interpreter's ABI first). So the variable does not cover an interpreter
+older than 3.11 that FindPython meets before a suitable one, for example Apple's /usr/bin/python3 when its folder comes first on the PATH of
+a Mac: that is a limit of this hardening. On CI's runners FindPython finds Python 3.12 or later first. The hidden configure preset "base"
+sets the variable in its environment, which CMake sets while it configures and hands on to the build and test steps of the presets that use
+the configure preset (inheritConfigureEnvironment, true unless a preset says otherwise). JSON has no comments, so this test is where the
+reason is written down.
 
 It checks that "base" sets PYTHONSAFEPATH to "1", that every other configure preset inherits "base", directly or through others, and that no
 other preset of any kind sets the variable, in any letter case (Windows reads the names of environment variables in any letter case), in an
