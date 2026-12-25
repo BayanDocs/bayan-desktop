@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Builds the bayan-core C SDK (CORE-007) from the commit pinned in deps/bayan-core.json, so that the app can be tested against the real engine
 # (BAYAN_ENGINE=sdk). Before bayan-core publishes releases, shells may build core from a pinned commit (ADR-0002 §4, Phase 0 only).
-#   1. fetches exactly that commit into build/bayan-core, and checks that it got it and that the commit is on bayan-core's main branch (or
-#      uses the checkout given with --core, to try local changes to bayan-core; it then says when that checkout is not at the pinned commit);
+#   1. refuses, before it fetches anything, a pin that names any repository but https://github.com/BayanDocs/bayan-core.git, written exactly
+#      so, or a commit that is not a full hash; then fetches exactly that commit into build/bayan-core, and checks that it got it and that
+#      the commit is on bayan-core's main branch (or uses the checkout given with --core, to try local changes to bayan-core; it then says
+#      when that checkout is not at the pinned commit);
 #   2. installs, with rustup, the Rust version that commit pins in its rust-toolchain.toml, in the minimal profile and without updating rustup;
 #   3. builds the SDK with `cargo xtask sdk`, which builds with bayan-core's Cargo.lock (--locked), into build/bayan-core-sdk, in the layout
 #      that src/engine/README.md describes.
@@ -38,14 +40,30 @@ esac
 # Rust and CMake on Windows expect native paths.
 native() { if $windows; then cygpath -m "$1"; else echo "$1"; fi; }
 
-# The pin: a GitHub repository and a full commit hash, nothing else.
-pin=$("$python" -c 'import json, sys; pin = json.load(open(sys.argv[1], encoding="utf-8")); print(pin["repository"], pin["commit"])' \
-  "$(native "$root/deps/bayan-core.json")")
+# The pin: bayan-core's repository, written exactly as below, and a full commit hash, nothing else. The check below that the commit is on
+# main vouches for the commit only on bayan-core's own repository: any other repository's main holds whatever its owner pushes there, and
+# GitHub serves a fork's commits through the forked repository's URL too. So any other repository is refused here, before anything is
+# fetched, and so is any other spelling of this one, even one that GitHub would answer for it too (another letter case, no .git), so that a
+# change to the pin alone cannot make CI fetch and build another repository's code.
+core_repository=https://github.com/BayanDocs/bayan-core.git
+# Prints the pinned repository and commit, or says on standard error why the pin is refused and fails.
+read_pin() {
+  "$python" - "$(native "$root/deps/bayan-core.json")" "$core_repository" <<'EOF'
+import json, re, sys
+path, core_repository = sys.argv[1:]
+with open(path, encoding="utf-8") as f:
+    pin = json.load(f)
+repository, commit = (pin.get("repository"), pin.get("commit")) if isinstance(pin, dict) else (None, None)
+if repository != core_repository:
+    sys.exit(f"deps/bayan-core.json must name the repository {core_repository}, written exactly so, not {repository!r}: "
+             "CI builds the engine only from bayan-core's own repository")
+if not isinstance(commit, str) or not re.fullmatch("[0-9a-f]{40}", commit):
+    sys.exit(f"deps/bayan-core.json must name a full 40-character commit hash in lowercase, not {commit!r}")
+print(repository, commit)
+EOF
+}
+pin=$(read_pin)
 read -r repository commit <<<"$pin"
-if [[ ! $repository =~ ^https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\.git$ ]] || [[ ! $commit =~ ^[0-9a-f]{40}$ ]]; then
-  echo "deps/bayan-core.json must name a https://github.com/<owner>/<repository>.git URL and a full 40-character commit hash" >&2
-  exit 1
-fi
 
 if [[ -z $core_dir ]]; then
   core_dir="$root/build/bayan-core"

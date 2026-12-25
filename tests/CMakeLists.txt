@@ -158,3 +158,15 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
     ENVIRONMENT "BAYAN_UBUNTU_PACKAGES=${PROJECT_SOURCE_DIR}/scripts/ubuntu-packages.sh"
     TIMEOUT 300)
 endif()
+
+# The bayan-core pin (scripts/build-engine-sdk.sh, deps/bayan-core.json): the script refuses every repository but
+# https://github.com/BayanDocs/bayan-core.git, written exactly so, and a commit that is not a full hash, before it runs git, so that a change
+# to the pin alone cannot make CI fetch and build another repository's code. The test runs a copy of the script with stand-ins for git,
+# rustup and cargo, so it needs no network. On Linux and macOS only: on Windows, CI runs the script in Git Bash, and a program that CTest
+# starts there could find the bash of the Windows Subsystem for Linux first.
+if(NOT CMAKE_HOST_WIN32)
+  add_test(NAME supply_chain.bayan_core_pin COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/engine-sdk/test_build_engine_sdk.py")
+  set_tests_properties(supply_chain.bayan_core_pin PROPERTIES
+    ENVIRONMENT "BAYAN_BUILD_ENGINE_SDK=${PROJECT_SOURCE_DIR}/scripts/build-engine-sdk.sh"
+    TIMEOUT 120)
+endif()
