@@ -75,8 +75,10 @@ install_venv() {
   if [ ! -f "$venv/.complete" ]; then
     say "installing $name from $(basename "$requirements") into $venv" >&2
     rm -rf -- "$venv"
-    "$python" -m venv "$venv"
-    "$(venv_bin "$venv")/python" -m pip install --quiet --no-input --disable-pip-version-check \
+    # Isolated (-I), as in qt_pin(): with -m too, Python would otherwise put the working folder first on its module path, where a venv.py
+    # or pip.py would run in place of the standard library's venv or the environment's pip.
+    "$python" -I -m venv "$venv"
+    "$(venv_bin "$venv")/python" -I -m pip install --quiet --no-input --disable-pip-version-check \
       --require-hashes --only-binary :all: -r "$requirements" >&2
     touch "$venv/.complete"
   fi
