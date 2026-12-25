@@ -14,6 +14,8 @@
 **/CLAUDE.local.md @Gabrielc1925
 # How Git shows and checks out files, in whatever folder (Git reads a .gitattributes in every folder): an attribute such as -diff, binary or linguist-generated hides a file's changes from git diff, which agent reviewers read, and from GitHub's review page, and text, eol or working-tree-encoding change the bytes that a checkout writes.
 **/.gitattributes @Gabrielc1925
+# Where vulnerability reports go: SECURITY.md sends them to GitHub's private vulnerability reporting, or to security@bayandocs.org, so a change could redirect reports of vulnerabilities that are not public yet (the security review of bayan-web#25).
+/SECURITY.md @Gabrielc1925
 # The FFI boundary: the shell's side of the engine's C interface.
 /src/engine/ @Gabrielc1925
 # What CI downloads, checks and installs before and during the gate (ADR-0017): CI runs the pull request's own copy of these files, so a change here decides what CI fetches and runs, and how it is checked. Every file in these two folders is such a file, and a new one is covered as soon as it is added.
