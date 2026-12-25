@@ -39,7 +39,7 @@ esac
 python=${PYTHON:-}
 if [ -z "$python" ]; then
   for candidate in python3 python; do
-    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
       python=$candidate
       break
     fi
@@ -107,7 +107,7 @@ if $want_qt; then
   if [ -z "$qt_dir" ]; then
     # Does nothing if this Qt is already installed; otherwise downloads it from Qt's servers and checks every archive's SHA-256.
     qt_dir="$tools_dir/Qt/$qt_version/$(qt_pin directory)"
-    "$python" "$root/scripts/install-qt.py" --prefix "$tools_dir/Qt" --cmake "$tools_bin/cmake" --pins "$root/deps/qt.json" >&2 ||
+    "$python" -I "$root/scripts/install-qt.py" --prefix "$tools_dir/Qt" --cmake "$tools_bin/cmake" --pins "$root/deps/qt.json" >&2 ||
       die "installing Qt $qt_version failed"
     qt_matches "$qt_dir" "$qt_version" || die "Qt $qt_version was not installed where expected ($qt_dir)"
   fi

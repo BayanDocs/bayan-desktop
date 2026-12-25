@@ -143,7 +143,7 @@ endforeach()
 
 # The Qt installer (scripts/install-qt.py), run against a small fake Qt repository on disk.
 find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
-add_test(NAME install_qt COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/install-qt/test_install_qt.py")
+add_test(NAME install_qt COMMAND Python3::Interpreter -I "${CMAKE_CURRENT_SOURCE_DIR}/install-qt/test_install_qt.py")
 set_tests_properties(install_qt PROPERTIES
   ENVIRONMENT "BAYAN_INSTALL_QT=${PROJECT_SOURCE_DIR}/scripts/install-qt.py;BAYAN_TEST_CMAKE=${CMAKE_COMMAND}"
   TIMEOUT 120)
@@ -151,18 +151,18 @@ set_tests_properties(install_qt PROPERTIES
 # The Qt release-age check (scripts/check-qt-release-age.py, ADR-0017 rule 4): its tests, against small Git repositories made on the fly, and
 # the check itself on this repository: the Qt release pinned in deps/qt.json must be at least 24 hours older than the commit that pinned it.
 # The check reads the Git history, so a shallow clone fails it (CI checks out with fetch-depth: 0); a source tree without Git skips it.
-add_test(NAME supply_chain.qt_release_age_tests COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/qt-release-age/test_check_qt_release_age.py")
+add_test(NAME supply_chain.qt_release_age_tests COMMAND Python3::Interpreter -I "${CMAKE_CURRENT_SOURCE_DIR}/qt-release-age/test_check_qt_release_age.py")
 set_tests_properties(supply_chain.qt_release_age_tests PROPERTIES
   ENVIRONMENT "BAYAN_CHECK_QT_RELEASE_AGE=${PROJECT_SOURCE_DIR}/scripts/check-qt-release-age.py"
   TIMEOUT 120)
-add_test(NAME supply_chain.qt_release_age COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/scripts/check-qt-release-age.py" --root "${PROJECT_SOURCE_DIR}")
+add_test(NAME supply_chain.qt_release_age COMMAND Python3::Interpreter -I "${PROJECT_SOURCE_DIR}/scripts/check-qt-release-age.py" --root "${PROJECT_SOURCE_DIR}")
 set_tests_properties(supply_chain.qt_release_age PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
 # The Ubuntu packages of the Linux CI jobs (X-005): deps/ubuntu-packages.lock is well formed, its snapshot date is not before its base image
 # was created, it configures every package it unpacks, and every job that installs it runs in its base image, and no workflow runs apt;
 # no job that installs it unpacks a cache, CodeQL's own included, the jobs that unpack one run without a container and may only read, and
 # every required check that needs such a job, directly or through other jobs, fails, rather than being skipped, when it failed (FU-31).
-add_test(NAME supply_chain.ubuntu_packages_lock COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/ubuntu-packages/test_lock.py")
+add_test(NAME supply_chain.ubuntu_packages_lock COMMAND Python3::Interpreter -I "${CMAKE_CURRENT_SOURCE_DIR}/ubuntu-packages/test_lock.py")
 set_tests_properties(supply_chain.ubuntu_packages_lock PROPERTIES
   ENVIRONMENT "BAYAN_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
   TIMEOUT 60)
@@ -170,7 +170,7 @@ set_tests_properties(supply_chain.ubuntu_packages_lock PROPERTIES
 # stalls, mismatches, files larger than the lock's size, redirects to http://, the cache), the checks of its install command with stand-ins
 # for dpkg, and the checks of its lock command with a stand-in for Docker. Needs curl and openssl.
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
-  add_test(NAME supply_chain.ubuntu_packages_script COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/ubuntu-packages/test_script.py")
+  add_test(NAME supply_chain.ubuntu_packages_script COMMAND Python3::Interpreter -I "${CMAKE_CURRENT_SOURCE_DIR}/ubuntu-packages/test_script.py")
   set_tests_properties(supply_chain.ubuntu_packages_script PROPERTIES
     ENVIRONMENT "BAYAN_UBUNTU_PACKAGES=${PROJECT_SOURCE_DIR}/scripts/ubuntu-packages.sh"
     TIMEOUT 300)
@@ -182,7 +182,7 @@ endif()
 # rustup and cargo, so it needs no network. On Linux and macOS only: on Windows, CI runs the script in Git Bash, and a program that CTest
 # starts there could find the bash of the Windows Subsystem for Linux first.
 if(NOT CMAKE_HOST_WIN32)
-  add_test(NAME supply_chain.bayan_core_pin COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/engine-sdk/test_build_engine_sdk.py")
+  add_test(NAME supply_chain.bayan_core_pin COMMAND Python3::Interpreter -I "${CMAKE_CURRENT_SOURCE_DIR}/engine-sdk/test_build_engine_sdk.py")
   set_tests_properties(supply_chain.bayan_core_pin PROPERTIES
     ENVIRONMENT "BAYAN_BUILD_ENGINE_SDK=${PROJECT_SOURCE_DIR}/scripts/build-engine-sdk.sh"
     TIMEOUT 120)
