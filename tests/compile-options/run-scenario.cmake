@@ -1,10 +1,12 @@
 # Configures the compile-options fixture (CMakeLists.txt in this directory) for one scenario and checks the outcome. Run by CTest (see
 # tests/CMakeLists.txt). "accepted" must configure and say that every target gets bayan::compile_options; "refused" must fail and name, one
-# per line, exactly the targets listed below, none of those that pass in both scenarios.
+# per line, exactly the targets listed below, none of those that pass in every scenario; "subdirs" must fail because it calls subdirs().
 
 set(refused_targets
   no_options_executable no_options_static no_options_shared no_options_module no_options_object
-  interface_only conditional takes_settings_of_refused takes_options_only static_takes_settings in_subdirectory)
+  interface_only conditional takes_settings_of_refused takes_options_only static_takes_settings in_subdirectory
+  link_in_list_expression options_nested_in_condition options_nested_in_never options_in_list_expression definitions_in_list_expression
+  takes_settings_of_each_other_a takes_settings_of_each_other_b made_by_a_later_deferred_call)
 
 file(REMOVE_RECURSE "${WORK_DIR}")
 set(generator_args -G "${GENERATOR}")
@@ -42,6 +44,13 @@ elseif(SCENARIO STREQUAL "refused")
   list(SORT expected)
   if(NOT named STREQUAL expected)
     message(FATAL_ERROR "The check named the targets\n  ${named}\nbut should have named exactly\n  ${expected}")
+  endif()
+elseif(SCENARIO STREQUAL "subdirs")
+  if(result EQUAL 0)
+    message(FATAL_ERROR "Configuration succeeded, but the module should have refused subdirs().")
+  endif()
+  if(NOT output MATCHES "subdirs\\(\\) is refused")
+    message(FATAL_ERROR "The output does not say that subdirs() is refused.")
   endif()
 else()
   message(FATAL_ERROR "No expectation for scenario '${SCENARIO}'")

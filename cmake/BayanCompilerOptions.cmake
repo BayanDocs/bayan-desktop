@@ -86,7 +86,8 @@ endif()
 # count. Interface libraries, which compile nothing, imported targets, which the project does not build, and custom targets are left alone.
 # One other way counts, for object libraries only: taking the compile options and the compile definitions of one target that passes, through
 # $<TARGET_PROPERTY:<owner>,COMPILE_OPTIONS> and $<TARGET_PROPERTY:<owner>,COMPILE_DEFINITIONS>, as Qt gives the object libraries of a
-# target's resources and of a static plugin's initializer the settings of the target they belong to. tests/compile-options/ tests the check.
+# target's resources and of a static plugin's initializer the settings of the target they belong to. In the link, the options and the
+# definitions alike, only items that stand outside every generator expression count, matched whole. tests/compile-options/ tests the check.
 
 # Collects every directory of the project, starting at <dir>.
 function(_bayan_compile_options_directories dir out_var)
@@ -99,11 +100,35 @@ function(_bayan_compile_options_directories dir out_var)
   set(${out_var} "${result}" PARENT_SCOPE)
 endfunction()
 
+# Sets <out_var> to the items of the list <items> that stand outside every generator expression. CMake hands a property back split at every
+# semicolon, also at those inside a generator expression, so "$<$<CONFIG:Release>:a;b>" comes back as two items, the second of which would
+# look like a plain one. The depth of generator expressions is therefore carried from item to item (each "$<" opens one, each ">" closes
+# one), and only the items that start at depth 0 are kept, to be compared whole.
+function(_bayan_items_outside_generator_expressions items out_var)
+  set(result "")
+  set(depth 0)
+  foreach(item IN LISTS items)
+    if(depth EQUAL 0)
+      list(APPEND result "${item}")
+    endif()
+    string(REGEX MATCHALL "\\$<|>" marks "${item}")
+    foreach(mark IN LISTS marks)
+      if(mark STREQUAL "$<")
+        math(EXPR depth "${depth} + 1")
+      elseif(depth GREATER 0)
+        math(EXPR depth "${depth} - 1")
+      endif()
+    endforeach()
+  endforeach()
+  set(${out_var} "${result}" PARENT_SCOPE)
+endfunction()
+
 # Sets <out_var> to an empty string if <target> gets these settings, and otherwise to why it does not. <seen> lists the object libraries
 # whose settings led to <target>, so that object libraries that take each other's settings fail instead of recursing for ever.
 function(_bayan_compile_options_problem target seen out_var)
-  get_target_property(items "${target}" LINK_LIBRARIES)
-  if(items AND ("bayan::compile_options" IN_LIST items OR "bayan_compile_options" IN_LIST items))
+  get_target_property(link_items "${target}" LINK_LIBRARIES)
+  _bayan_items_outside_generator_expressions("${link_items}" items)
+  if("bayan::compile_options" IN_LIST items OR "bayan_compile_options" IN_LIST items)
     set(${out_var} "" PARENT_SCOPE)
     return()
   endif()
@@ -112,15 +137,22 @@ function(_bayan_compile_options_problem target seen out_var)
   if(NOT type STREQUAL "OBJECT_LIBRARY" OR target IN_LIST seen)
     return()
   endif()
-  get_target_property(options "${target}" COMPILE_OPTIONS)
-  string(REGEX MATCHALL "\\$<TARGET_PROPERTY:[^,<>$]+,COMPILE_OPTIONS>" copied "${options}")
-  list(LENGTH copied count)
+  get_target_property(option_items "${target}" COMPILE_OPTIONS)
+  _bayan_items_outside_generator_expressions("${option_items}" options)
+  set(owners "")
+  foreach(option IN LISTS options)
+    if(option MATCHES "^\\$<TARGET_PROPERTY:([^,<>$]+),COMPILE_OPTIONS>$")
+      list(APPEND owners "${CMAKE_MATCH_1}")
+    endif()
+  endforeach()
+  list(LENGTH owners count)
   if(NOT count EQUAL 1)
     return()
   endif()
-  string(REGEX REPLACE "^\\$<TARGET_PROPERTY:([^,<>$]+),COMPILE_OPTIONS>$" "\\1" owner "${copied}")
-  get_target_property(definitions "${target}" COMPILE_DEFINITIONS)
-  if(NOT definitions OR NOT "$<TARGET_PROPERTY:${owner},COMPILE_DEFINITIONS>" IN_LIST definitions)
+  list(GET owners 0 owner)
+  get_target_property(definition_items "${target}" COMPILE_DEFINITIONS)
+  _bayan_items_outside_generator_expressions("${definition_items}" definitions)
+  if(NOT "$<TARGET_PROPERTY:${owner},COMPILE_DEFINITIONS>" IN_LIST definitions)
     set(${out_var} "takes the compile options of '${owner}' but not its compile definitions" PARENT_SCOPE)
     return()
   endif()
@@ -171,4 +203,17 @@ function(bayan_compile_options_check)
   message(STATUS "Compiler options: OK (every executable and library gets bayan::compile_options)")
 endfunction()
 
-cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL bayan_compile_options_check)
+# The check is scheduled through a second deferral: the first deferred call runs at the end of the top-level directory and schedules the
+# check again, which puts it after every call that was deferred to that directory later than this file was included, Qt's own among them,
+# as qt6_finalize_target in Qt6CoreMacros.cmake re-defers itself. So the check also sees a target that such a call makes.
+cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}"
+  CALL cmake_language DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL bayan_compile_options_check)
+
+# The deprecated subdirs() configures its folders only after the top-level directory's deferred calls, the check among them, which would
+# see those folders before they make any target; add_subdirectory() configures a folder at once. So every project that includes this file
+# refuses subdirs(). (Defining a function of that name replaces CMake's command, which stays reachable as _subdirs(), and a further
+# definition only moves it to another name; only a deliberate change to a CMake file, which CODEOWNERS lists, could call it.)
+function(subdirs)
+  message(FATAL_ERROR "subdirs() is refused in this project: it configures its folders only after the check that every target gets "
+    "bayan::compile_options has run (cmake/BayanCompilerOptions.cmake). Use add_subdirectory() instead.")
+endfunction()

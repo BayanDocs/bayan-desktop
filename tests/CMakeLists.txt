@@ -125,9 +125,10 @@ foreach(scenario IN ITEMS forbidden-requested forbidden-linked forbidden-found u
 endforeach()
 
 # The compile-options check (cmake/BayanCompilerOptions.cmake): configuring a small fixture project must succeed when every executable and
-# library gets bayan::compile_options in a way that counts, and must fail, naming exactly the targets that leave the options out, in each
-# way that the check must see. The fixture is configured, never built, with the compiler of this build.
-foreach(scenario IN ITEMS accepted refused)
+# library gets bayan::compile_options in a way that counts, must fail, naming exactly the targets that leave the options out, in each way
+# that the check must see, and must fail when it calls the deprecated subdirs(), whose folders the check would see before they make any
+# target. The fixture is configured, never built, with the compiler of this build.
+foreach(scenario IN ITEMS accepted refused subdirs)
   add_test(NAME compile_options.${scenario}
     COMMAND "${CMAKE_COMMAND}"
       -D "SCENARIO=${scenario}"
