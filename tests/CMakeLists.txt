@@ -148,6 +148,14 @@ set_tests_properties(install_qt PROPERTIES
   ENVIRONMENT "BAYAN_INSTALL_QT=${PROJECT_SOURCE_DIR}/scripts/install-qt.py;BAYAN_TEST_CMAKE=${CMAKE_COMMAND}"
   TIMEOUT 120)
 
+# The presets (CMakePresets.json, PY-ISOLATE): the hidden configure preset "base", which every other configure preset inherits, sets
+# PYTHONSAFEPATH=1, so that the Python that FindPython above starts with -c, in CMake's working folder, leaves that folder, the root of the
+# checkout when a preset runs there, off its module path; no preset sets the variable otherwise or keeps it from a build or test step.
+add_test(NAME presets.python_safe_path COMMAND Python3::Interpreter -I "${CMAKE_CURRENT_SOURCE_DIR}/presets/test_presets.py")
+set_tests_properties(presets.python_safe_path PROPERTIES
+  ENVIRONMENT "BAYAN_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
+  TIMEOUT 60)
+
 # The Qt release-age check (scripts/check-qt-release-age.py, ADR-0017 rule 4): its tests, against small Git repositories made on the fly, and
 # the check itself on this repository: the Qt release pinned in deps/qt.json must be at least 24 hours older than the commit that pinned it.
 # The check reads the Git history, so a shallow clone fails it (CI checks out with fetch-depth: 0); a source tree without Git skips it.
