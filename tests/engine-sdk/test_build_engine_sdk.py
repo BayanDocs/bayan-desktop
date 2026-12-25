@@ -9,7 +9,9 @@ https://github.com/BayanDocs/bayan-core.git, written exactly so, before it runs 
 Each test runs a copy of the script next to a pin of its own, with stand-ins for git, rustup and cargo first on PATH that record how they
 were called and fail, so nothing is ever fetched or built and no network is needed. A pin that names any other repository, in whatever
 form, or a commit that is not a full hash, must stop the script before any of them runs; the one accepted form must get as far as fetching
-exactly that repository and commit.
+exactly that repository and commit. The script reads the pin with Python run isolated, so a json.py or re.py in its working folder cannot
+answer in place of the standard library's, and checks the answer again in bash, so a pin reader that answers anything else, here a
+stand-in for Python, stops it before git runs too.
 
 Environment: BAYAN_BUILD_ENGINE_SDK (the script; by default the one in this repository).
 """
@@ -39,6 +41,19 @@ if [ "${0##*/}" = git ] && [ "$1" = init ]; then exit 0; fi
 exit 97
 """
 
+# A module that a Python program would import from its working folder in place of the standard library's, if Python put that folder on its
+# module path: it prints another repository with the pinned commit, as the pin reader prints its answer, and ends Python there.
+HIJACKING_MODULE = """import os, sys
+sys.stdout.write("https://github.com/someone/bayan-core.git 1c59fe980f30e7b24233e857c1f778dc93aa6826\\n")
+sys.stdout.flush()
+os._exit(0)
+"""
+
+# A stand-in for Python as the script's pin reader: whatever it is given, it prints $BAYAN_TEST_PIN_READER_OUTPUT.
+PIN_READER_STAND_IN = """#!/bin/sh
+printf '%s\\n' "$BAYAN_TEST_PIN_READER_OUTPUT"
+"""
+
 
 class PinTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -60,12 +75,14 @@ class PinTest(unittest.TestCase):
             "BAYAN_TEST_CALL_LOG": str(self.log),
         }
 
-    def run_script(self, pin: object, *arguments: str) -> subprocess.CompletedProcess[str]:
-        """Writes the pin as deps/bayan-core.json and runs the script's copy with the stand-ins, after clearing the log of calls."""
+    def run_script(self, pin: object, *arguments: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        """Writes the pin as deps/bayan-core.json and runs the script's copy with the stand-ins, in the working folder <cwd> if given,
+        after clearing the log of calls."""
         (self.root / "deps" / "bayan-core.json").write_text(json.dumps(pin, indent=2) + "\n", encoding="utf-8")
         self.log.unlink(missing_ok=True)
         return subprocess.run(
             ["bash", str(self.root / "scripts" / "build-engine-sdk.sh"), *arguments],
+            cwd=cwd,
             env=self.environment,
             capture_output=True,
             text=True,
@@ -93,6 +110,8 @@ class PinTest(unittest.TestCase):
             "https://github.com/BayanDocs/Bayan-Core.git",
             "https://github.com/BayanDocs/bayan-core",
             "https://github.com/BayanDocs/bayan-core.git/",
+            "https://github.com:443/BayanDocs/bayan-core.git",
+            "HTTPS://GITHUB.COM/BayanDocs/bayan-core.git",
             # The exact form with white space around it.
             "https://github.com/BayanDocs/bayan-core.git ",
             " https://github.com/BayanDocs/bayan-core.git",
@@ -137,6 +156,37 @@ class PinTest(unittest.TestCase):
         for commit in (COMMIT[:12], COMMIT.upper(), COMMIT + "0", COMMIT + "\n", "main", "", None, 1):
             with self.subTest(commit=commit):
                 self.assert_refused_before_any_program_ran(self.run_script({"repository": REPOSITORY, "commit": commit}))
+
+    def test_modules_in_the_working_folder_do_not_answer_for_the_standard_library(self) -> None:
+        # CI runs the script from the repository's root, where a json.py or re.py would be covered only by CODEOWNERS' default entry. Python
+        # reading its program from standard input puts its working folder first on the module path unless it runs isolated (-I).
+        working_folder = self.root / "working-folder"
+        working_folder.mkdir()
+        for module in ("json", "re"):
+            (working_folder / f"{module}.py").write_text(HIJACKING_MODULE, encoding="utf-8")
+        result = self.run_script({"repository": REPOSITORY, "commit": COMMIT}, cwd=working_folder)
+        self.assertEqual(result.returncode, STAND_IN_FAILED, result.stderr)
+        fetches = [call for call in self.calls() if "fetch" in call]
+        self.assertEqual(len(fetches), 1, self.calls())
+        self.assertEqual(fetches[0][-2:], [REPOSITORY, COMMIT], "a module in the working folder chose what the script fetched")
+
+    def test_refuses_any_other_answer_of_the_pin_reader_before_it_runs_git(self) -> None:
+        # The script checks the reader's answer again in bash, so that nothing Python does, now or later, can change what git fetches.
+        reader = self.root / "stand-ins" / "python-stand-in"
+        reader.write_text(PIN_READER_STAND_IN, encoding="utf-8")
+        reader.chmod(0o755)
+        self.environment["PYTHON"] = str(reader)
+        for output in (
+            f"https://github.com/someone/bayan-core.git {COMMIT}",
+            f"/srv/bayan-core {COMMIT}",
+            f"{REPOSITORY} {COMMIT[:12]}",
+            f"{REPOSITORY} {COMMIT} {COMMIT}",
+            f"{REPOSITORY}",
+            "",
+        ):
+            with self.subTest(output=output):
+                self.environment["BAYAN_TEST_PIN_READER_OUTPUT"] = output
+                self.assert_refused_before_any_program_ran(self.run_script({"repository": REPOSITORY, "commit": COMMIT}))
 
     def test_fetches_exactly_the_pinned_commit_of_bayan_core(self) -> None:
         result = self.run_script({"repository": REPOSITORY, "commit": COMMIT, "committed": "2026-12-24T11:44:50Z"})

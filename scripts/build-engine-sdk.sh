@@ -46,9 +46,11 @@ native() { if $windows; then cygpath -m "$1"; else echo "$1"; fi; }
 # fetched, and so is any other spelling of this one, even one that GitHub would answer for it too (another letter case, no .git), so that a
 # change to the pin alone cannot make CI fetch and build another repository's code.
 core_repository=https://github.com/BayanDocs/bayan-core.git
-# Prints the pinned repository and commit, or says on standard error why the pin is refused and fails.
+# Prints the pinned repository and commit, or says on standard error why the pin is refused and fails. Python runs isolated (-I): without
+# its working folder on the module path, where a json.py or re.py at the repository's root, from which CI runs this script, would answer
+# in place of the standard library's, and without PYTHON* variables or the user's packages.
 read_pin() {
-  "$python" - "$(native "$root/deps/bayan-core.json")" "$core_repository" <<'EOF'
+  "$python" -I - "$(native "$root/deps/bayan-core.json")" "$core_repository" <<'EOF'
 import json, re, sys
 path, core_repository = sys.argv[1:]
 with open(path, encoding="utf-8") as f:
@@ -64,6 +66,11 @@ EOF
 }
 pin=$(read_pin)
 read -r repository commit <<<"$pin"
+# The reader's answer is checked again here, before git sees it, so that nothing Python does, now or later, can change what git fetches.
+if [[ $repository != "$core_repository" ]] || [[ ! $commit =~ ^[0-9a-f]{40}$ ]]; then
+  echo "The pin reader did not answer with $core_repository and a full 40-character commit hash, so nothing is fetched" >&2
+  exit 1
+fi
 
 if [[ -z $core_dir ]]; then
   core_dir="$root/build/bayan-core"
