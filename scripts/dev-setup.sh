@@ -47,9 +47,11 @@ if [ -z "$python" ]; then
 fi
 [ -n "$python" ] || die "Python 3.11 or newer is required (set PYTHON to its path)"
 
-# Reads one value from deps/qt.json: a top-level key, or a key of this operating system's entry under "hosts".
+# Reads one value from deps/qt.json: a top-level key, or a key of this operating system's entry under "hosts". Python runs isolated (-I),
+# here and in digest() below: without the working folder on its module path, where a json.py or hashlib.py at the repository's root, from
+# which CI runs this script, would answer in place of the standard library's, and without PYTHON* variables or the user's packages.
 qt_pin() {
-  "$python" - "$root/deps/qt.json" "$host" "$1" <<'EOF'
+  "$python" -I - "$root/deps/qt.json" "$host" "$1" <<'EOF'
 import json, sys
 path, host, key = sys.argv[1:]
 with open(path, encoding="utf-8") as f:
@@ -61,7 +63,7 @@ EOF
 
 # Prints the first 16 hex digits of the SHA-256 of the given files (portable: no sha256sum on macOS).
 digest() {
-  "$python" -c 'import hashlib, sys; h = hashlib.sha256(); [h.update(open(p, "rb").read()) for p in sys.argv[1:]]; print(h.hexdigest()[:16])' "$@"
+  "$python" -I -c 'import hashlib, sys; h = hashlib.sha256(); [h.update(open(p, "rb").read()) for p in sys.argv[1:]]; print(h.hexdigest()[:16])' "$@"
 }
 
 venv_bin() { if [ "$host" = windows ]; then echo "$1/Scripts"; else echo "$1/bin"; fi; }
@@ -73,8 +75,10 @@ install_venv() {
   if [ ! -f "$venv/.complete" ]; then
     say "installing $name from $(basename "$requirements") into $venv" >&2
     rm -rf -- "$venv"
-    "$python" -m venv "$venv"
-    "$(venv_bin "$venv")/python" -m pip install --quiet --no-input --disable-pip-version-check \
+    # Isolated (-I), as in qt_pin(): with -m too, Python would otherwise put the working folder first on its module path, where a venv.py
+    # or pip.py would run in place of the standard library's venv or the environment's pip.
+    "$python" -I -m venv "$venv"
+    "$(venv_bin "$venv")/python" -I -m pip install --quiet --no-input --disable-pip-version-check \
       --require-hashes --only-binary :all: -r "$requirements" >&2
     touch "$venv/.complete"
   fi

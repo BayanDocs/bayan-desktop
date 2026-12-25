@@ -124,6 +124,23 @@ foreach(scenario IN ITEMS forbidden-requested forbidden-linked forbidden-found u
       -P "${CMAKE_CURRENT_SOURCE_DIR}/qt-policy/run-scenario.cmake")
 endforeach()
 
+# The compile-options check (cmake/BayanCompilerOptions.cmake): configuring a small fixture project must succeed when every executable and
+# library gets bayan::compile_options in a way that counts, must fail, naming exactly the targets that leave the options out, in each way
+# that the check must see, and must fail when it calls the deprecated subdirs(), whose folders the check would see before they make any
+# target. The fixture is configured, never built, with the compiler of this build.
+foreach(scenario IN ITEMS accepted refused subdirs)
+  add_test(NAME compile_options.${scenario}
+    COMMAND "${CMAKE_COMMAND}"
+      -D "SCENARIO=${scenario}"
+      -D "FIXTURE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/compile-options"
+      -D "WORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/compile-options/${scenario}"
+      -D "OPTIONS_MODULE=${PROJECT_SOURCE_DIR}/cmake/BayanCompilerOptions.cmake"
+      -D "GENERATOR=${CMAKE_GENERATOR}"
+      -D "MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+      -D "CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/compile-options/run-scenario.cmake")
+endforeach()
+
 # The Qt installer (scripts/install-qt.py), run against a small fake Qt repository on disk.
 find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
 add_test(NAME install_qt COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/install-qt/test_install_qt.py")
@@ -157,4 +174,16 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
   set_tests_properties(supply_chain.ubuntu_packages_script PROPERTIES
     ENVIRONMENT "BAYAN_UBUNTU_PACKAGES=${PROJECT_SOURCE_DIR}/scripts/ubuntu-packages.sh"
     TIMEOUT 300)
+endif()
+
+# The bayan-core pin (scripts/build-engine-sdk.sh, deps/bayan-core.json): the script refuses every repository but
+# https://github.com/BayanDocs/bayan-core.git, written exactly so, and a commit that is not a full hash, before it runs git, so that a change
+# to the pin alone cannot make CI fetch and build another repository's code. The test runs a copy of the script with stand-ins for git,
+# rustup and cargo, so it needs no network. On Linux and macOS only: on Windows, CI runs the script in Git Bash, and a program that CTest
+# starts there could find the bash of the Windows Subsystem for Linux first.
+if(NOT CMAKE_HOST_WIN32)
+  add_test(NAME supply_chain.bayan_core_pin COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/engine-sdk/test_build_engine_sdk.py")
+  set_tests_properties(supply_chain.bayan_core_pin PROPERTIES
+    ENVIRONMENT "BAYAN_BUILD_ENGINE_SDK=${PROJECT_SOURCE_DIR}/scripts/build-engine-sdk.sh"
+    TIMEOUT 120)
 endif()
