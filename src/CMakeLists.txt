@@ -55,6 +55,10 @@ target_include_directories(bayan_shell PUBLIC
 target_link_libraries(bayan_shell
   PUBLIC bayan_engine Qt6::Gui Qt6::Qml Qt6::Quick
   PRIVATE bayan::compile_options)
+# qt_add_qml_module also made bayan_shellplugin, the module's static plugin, and bayan_shellplugin_init, the object library that registers
+# the plugin and takes its compile settings. Both compile code that Qt generates (the plugin's class, its registration and the moc output of
+# each), which is linked into the app and the tests, so they get the project's warnings, hardening and sanitizers like the rest of it.
+target_link_libraries(bayan_shellplugin PRIVATE bayan::compile_options)
 
 qt_add_executable(bayan-desktop WIN32 MACOSX_BUNDLE
   main.cpp

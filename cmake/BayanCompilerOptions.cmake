@@ -1,5 +1,6 @@
 # Compiler settings shared by every target of bayan-desktop: strict warnings (errors by default), hardening, and optional sanitizers.
-# Targets opt in by linking bayan::compile_options. Third-party headers (Qt) are included as system headers, so their warnings are not ours to fix.
+# Targets opt in by linking bayan::compile_options, and the configuration fails if one does not (bayan_compile_options_check below).
+# Third-party headers (Qt) are included as system headers, so their warnings are not ours to fix.
 
 include_guard(GLOBAL)
 
@@ -76,3 +77,98 @@ else()
       $<$<NOT:$<CONFIG:Debug>>:-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=${fortify_level}>)
   endif()
 endif()
+
+# Every executable and library that the project builds gets these settings (FU-24's second follow-up, DESK-HYGIENE), so that a target that
+# leaves them out fails the configuration rather than depending on review. At the end of the configuration, bayan_compile_options_check()
+# names, in every directory of the project, each executable and each static, shared, module or object library whose LINK_LIBRARIES does not
+# hold bayan::compile_options (or bayan_compile_options) as an item of its own: a link that is INTERFACE only, which gives the settings to
+# the targets that link this one but not to the target itself, or one inside a generator expression, which can leave them out, does not
+# count. Interface libraries, which compile nothing, imported targets, which the project does not build, and custom targets are left alone.
+# One other way counts, for object libraries only: taking the compile options and the compile definitions of one target that passes, through
+# $<TARGET_PROPERTY:<owner>,COMPILE_OPTIONS> and $<TARGET_PROPERTY:<owner>,COMPILE_DEFINITIONS>, as Qt gives the object libraries of a
+# target's resources and of a static plugin's initializer the settings of the target they belong to. tests/compile-options/ tests the check.
+
+# Collects every directory of the project, starting at <dir>.
+function(_bayan_compile_options_directories dir out_var)
+  set(result "${dir}")
+  get_property(children DIRECTORY "${dir}" PROPERTY SUBDIRECTORIES)
+  foreach(child IN LISTS children)
+    _bayan_compile_options_directories("${child}" grandchildren)
+    list(APPEND result ${grandchildren})
+  endforeach()
+  set(${out_var} "${result}" PARENT_SCOPE)
+endfunction()
+
+# Sets <out_var> to an empty string if <target> gets these settings, and otherwise to why it does not. <seen> lists the object libraries
+# whose settings led to <target>, so that object libraries that take each other's settings fail instead of recursing for ever.
+function(_bayan_compile_options_problem target seen out_var)
+  get_target_property(items "${target}" LINK_LIBRARIES)
+  if(items AND ("bayan::compile_options" IN_LIST items OR "bayan_compile_options" IN_LIST items))
+    set(${out_var} "" PARENT_SCOPE)
+    return()
+  endif()
+  set(${out_var} "does not link bayan::compile_options" PARENT_SCOPE)
+  get_target_property(type "${target}" TYPE)
+  if(NOT type STREQUAL "OBJECT_LIBRARY" OR target IN_LIST seen)
+    return()
+  endif()
+  get_target_property(options "${target}" COMPILE_OPTIONS)
+  string(REGEX MATCHALL "\\$<TARGET_PROPERTY:[^,<>$]+,COMPILE_OPTIONS>" copied "${options}")
+  list(LENGTH copied count)
+  if(NOT count EQUAL 1)
+    return()
+  endif()
+  string(REGEX REPLACE "^\\$<TARGET_PROPERTY:([^,<>$]+),COMPILE_OPTIONS>$" "\\1" owner "${copied}")
+  get_target_property(definitions "${target}" COMPILE_DEFINITIONS)
+  if(NOT definitions OR NOT "$<TARGET_PROPERTY:${owner},COMPILE_DEFINITIONS>" IN_LIST definitions)
+    set(${out_var} "takes the compile options of '${owner}' but not its compile definitions" PARENT_SCOPE)
+    return()
+  endif()
+  if(NOT TARGET "${owner}")
+    set(${out_var} "takes its compile settings from '${owner}', which is not a target" PARENT_SCOPE)
+    return()
+  endif()
+  get_target_property(aliased "${owner}" ALIASED_TARGET)
+  if(aliased)
+    set(owner "${aliased}")
+  endif()
+  list(APPEND seen "${target}")
+  _bayan_compile_options_problem("${owner}" "${seen}" owner_problem)
+  if(owner_problem)
+    set(${out_var} "takes its compile settings from '${owner}', which ${owner_problem}" PARENT_SCOPE)
+  else()
+    set(${out_var} "" PARENT_SCOPE)
+  endif()
+endfunction()
+
+# Runs at the end of the configuration (scheduled below), in every project that includes this file: bayan-desktop and the stand-in SDK of
+# tests/engine-sdk.
+function(bayan_compile_options_check)
+  _bayan_compile_options_directories("${CMAKE_SOURCE_DIR}" directories)
+  set(problems "")
+  foreach(dir IN LISTS directories)
+    file(RELATIVE_PATH where "${CMAKE_SOURCE_DIR}" "${dir}")
+    if(where STREQUAL "")
+      set(where ".")
+    endif()
+    get_property(targets DIRECTORY "${dir}" PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(target IN LISTS targets)
+      get_target_property(type "${target}" TYPE)
+      if(type MATCHES "^(EXECUTABLE|STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY|OBJECT_LIBRARY)$")
+        _bayan_compile_options_problem("${target}" "" problem)
+        if(problem)
+          list(APPEND problems "target '${target}' (${type} in ${where}) ${problem}")
+        endif()
+      endif()
+    endforeach()
+  endforeach()
+  if(problems)
+    list(JOIN problems "\n  - " problem_text)
+    message(FATAL_ERROR "Every executable and library that the project builds must get the project's warnings, hardening and sanitizers: "
+      "link it with target_link_libraries(<target> PRIVATE bayan::compile_options), not only as INTERFACE and not inside a generator "
+      "expression (cmake/BayanCompilerOptions.cmake). These do not:\n  - ${problem_text}")
+  endif()
+  message(STATUS "Compiler options: OK (every executable and library gets bayan::compile_options)")
+endfunction()
+
+cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL bayan_compile_options_check)

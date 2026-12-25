@@ -124,6 +124,22 @@ foreach(scenario IN ITEMS forbidden-requested forbidden-linked forbidden-found u
       -P "${CMAKE_CURRENT_SOURCE_DIR}/qt-policy/run-scenario.cmake")
 endforeach()
 
+# The compile-options check (cmake/BayanCompilerOptions.cmake): configuring a small fixture project must succeed when every executable and
+# library gets bayan::compile_options in a way that counts, and must fail, naming exactly the targets that leave the options out, in each
+# way that the check must see. The fixture is configured, never built, with the compiler of this build.
+foreach(scenario IN ITEMS accepted refused)
+  add_test(NAME compile_options.${scenario}
+    COMMAND "${CMAKE_COMMAND}"
+      -D "SCENARIO=${scenario}"
+      -D "FIXTURE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/compile-options"
+      -D "WORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/compile-options/${scenario}"
+      -D "OPTIONS_MODULE=${PROJECT_SOURCE_DIR}/cmake/BayanCompilerOptions.cmake"
+      -D "GENERATOR=${CMAKE_GENERATOR}"
+      -D "MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+      -D "CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/compile-options/run-scenario.cmake")
+endforeach()
+
 # The Qt installer (scripts/install-qt.py), run against a small fake Qt repository on disk.
 find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
 add_test(NAME install_qt COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/install-qt/test_install_qt.py")
