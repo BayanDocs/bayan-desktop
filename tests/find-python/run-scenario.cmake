@@ -54,7 +54,8 @@ set(two "${WORK_DIR}/two")
 stand_in(prefix/bin/python3 "Python 3.14.0" 0)
 
 if(SCENARIO STREQUAL "first")
-  # The first folder with either name counts, because on Windows a virtual environment holds no python3; in one folder, python3 does.
+  # The first folder with either name counts, because on Windows a virtual environment may hold python without python3; in one folder,
+  # python3 comes first.
   stand_in(one/python "Python 3.11.0" 0)
   stand_in(two/python "Python 2.7.18" 0)
   stand_in(two/python3 "Python 3.14.0" 0)
