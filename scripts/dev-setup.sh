@@ -36,14 +36,15 @@ case "$(uname -s)" in
   *) die "unsupported operating system: $(uname -s)" ;;
 esac
 
-# The Python that PYTHON names, or else python3 or python, whichever is new enough. The tools folder's is made from it, and the build runs
-# its tests with that one (cmake/BayanPython.cmake).
-candidates=(python3 python)
-[ -z "${PYTHON:-}" ] || candidates=("$PYTHON")
+# The Python that PYTHON names, or else the first python3 on PATH that is new enough, or else the first such python; on Windows python comes
+# first, for the reason that cmake/BayanPython.cmake gives. It has to answer, because other programs can end with success too. The tools
+# folder's Python is made from it, and the build runs its tests with that one.
+names=(python3 python)
+[ "$host" != windows ] || names=(python python3)
 python=""
-for candidate in "${candidates[@]}"; do
-  if "$candidate" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then python=$candidate; break; fi
-done
+while IFS= read -r candidate; do
+  if [ "$("$candidate" -I -c 'import sys; print(sys.version_info >= (3, 11))' 2>/dev/null)" = True ]; then python=$candidate; break; fi
+done < <(if [ -n "${PYTHON:-}" ]; then echo "$PYTHON"; else type -ap "${names[@]}"; fi)
 [ -n "$python" ] || die "Python 3.11 or newer is required (set PYTHON to its path${PYTHON:+; now it is $PYTHON})"
 
 # Reads one value from deps/qt.json: a top-level key, or a key of this operating system's entry under "hosts". Python runs isolated (-I),

@@ -145,12 +145,13 @@ endforeach()
 # loaded (cmake/BayanPython.cmake). Each test starts it isolated (-I).
 set(python_minimum 3.11)
 bayan_find_python(BAYAN_PYTHON ${python_minimum})
-# That search itself, with stand-ins for Python in two folders on PATH: it takes the first one there, asks no other one, and stops the
-# configuration when that one is too old or does not run, or when there is none. And scripts/dev-setup.sh, which makes the tools folder's
-# Python, has the same minimum and refuses an older PYTHON, fails when the tools cannot be installed, and makes a folder anew whose tools do
-# not run. The stand-ins are shell scripts, so on Linux and macOS only.
+# That search itself, with stand-ins for Python in two folders on PATH: it takes the first one there, or the one given with -D, asks no other
+# one, and stops the configuration when that one is too old or does not run, or when there is none. And scripts/dev-setup.sh, which makes the
+# tools folder's Python, has the same minimum and refuses an older PYTHON, passes over an unsuitable one on PATH, starts pip with the options
+# that it must have, fails when the tools cannot be installed, and makes a folder anew whose tools do not run. Both take python before python3
+# on Windows, which the tests imitate. The stand-ins are shell scripts, so on Linux and macOS only.
 if(NOT CMAKE_HOST_WIN32)
-  foreach(scenario IN ITEMS first too_old missing broken setup_script setup_failure setup_repair)
+  foreach(scenario IN ITEMS first too_old missing broken given setup_script setup_failure setup_repair setup_windows)
     add_test(NAME find_python.${scenario}
       COMMAND "${CMAKE_COMMAND}"
         -D "SCENARIO=${scenario}"
