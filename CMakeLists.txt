@@ -19,6 +19,7 @@ list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 include(BayanQtPolicy)
 include(BayanCompilerOptions)
 include(BayanLint)
+include(BayanPython)
 
 set(BAYAN_ENGINE "stub" CACHE STRING "Engine implementation to link: 'stub' (built-in test engine) or 'sdk' (the bayan-core C SDK from CORE-007)")
 set_property(CACHE BAYAN_ENGINE PROPERTY STRINGS stub sdk)

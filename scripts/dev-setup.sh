@@ -4,7 +4,7 @@
 # The same script runs on developer machines, in BayanDocs cloud sessions and in CI, so that everyone builds with identical tool versions (ADR-0017):
 #   - CMake, Ninja, clang-format and clang-tidy from PyPI, pinned exactly and checked against the SHA-256 hashes in deps/requirements-tools.txt (pip --require-hashes, wheels only, so no package code runs at install time);
 #   - Qt at the exact version in deps/qt.json, installed by scripts/install-qt.py (Python standard library only), which checks every Qt archive against the SHA-256 hash published on download.qt.io. Only LGPL modules are installed (ADR-0013).
-# It is idempotent: tools live in directories named after a hash of their pin files, so running it again does nothing unless a pin changed.
+# It is idempotent: tools live in directories named after a hash of their pin files, so running it again does nothing unless a pin changed or the tools no longer run.
 #
 # Usage: scripts/dev-setup.sh [--link-dir DIR] [--no-qt]
 #   --link-dir DIR  also link the tools into DIR, a directory you put on PATH yourself (avoid /usr/local/bin on shared machines: CMake 4 refuses projects that declare cmake_minimum_required below 3.5)
@@ -36,16 +36,16 @@ case "$(uname -s)" in
   *) die "unsupported operating system: $(uname -s)" ;;
 esac
 
-python=${PYTHON:-}
-if [ -z "$python" ]; then
-  for candidate in python3 python; do
-    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
-      python=$candidate
-      break
-    fi
-  done
-fi
-[ -n "$python" ] || die "Python 3.11 or newer is required (set PYTHON to its path)"
+# The Python that PYTHON names, or else the first python3 on PATH that is new enough, or else the first such python; on Windows python comes
+# first, for the reason that cmake/BayanPython.cmake gives. It has to answer, because other programs can end with success too. The tools
+# folder's Python is made from it, and the build runs its tests with that one.
+names=(python3 python)
+[ "$host" != windows ] || names=(python python3)
+python=""
+while IFS= read -r candidate; do
+  if [ "$("$candidate" -I -c 'import sys; print(sys.version_info >= (3, 11))' 2>/dev/null)" = True ]; then python=$candidate; break; fi
+done < <(if [ -n "${PYTHON:-}" ]; then echo "$PYTHON"; else type -ap "${names[@]}"; fi)
+[ -n "$python" ] || die "Python 3.11 or newer is required (set PYTHON to its path${PYTHON:+; now it is $PYTHON})"
 
 # Reads one value from deps/qt.json: a top-level key, or a key of this operating system's entry under "hosts". Python runs isolated (-I),
 # here and in digest() below: without the working folder on its module path, where a json.py or hashlib.py at the repository's root, from
@@ -68,23 +68,6 @@ digest() {
 
 venv_bin() { if [ "$host" = windows ]; then echo "$1/Scripts"; else echo "$1/bin"; fi; }
 
-# Creates a virtual environment with the hash-pinned requirements of one file, unless it already exists. Prints its path.
-install_venv() {
-  local name=$1 requirements=$2 venv
-  venv="$tools_dir/$name-$(digest "$requirements")"
-  if [ ! -f "$venv/.complete" ]; then
-    say "installing $name from $(basename "$requirements") into $venv" >&2
-    rm -rf -- "$venv"
-    # Isolated (-I), as in qt_pin(): with -m too, Python would otherwise put the working folder first on its module path, where a venv.py
-    # or pip.py would run in place of the standard library's venv or the environment's pip.
-    "$python" -I -m venv "$venv"
-    "$(venv_bin "$venv")/python" -I -m pip install --quiet --no-input --disable-pip-version-check \
-      --require-hashes --only-binary :all: -r "$requirements" >&2
-    touch "$venv/.complete"
-  fi
-  echo "$venv"
-}
-
 # True if the directory is a Qt installation with the pinned version and the modules we use.
 qt_matches() {
   local dir=$1 version=$2
@@ -94,8 +77,28 @@ qt_matches() {
 
 mkdir -p "$tools_dir"
 
-tools_venv=$(install_venv tools "$root/deps/requirements-tools.txt")
+# The tools: a virtual environment with the hash-pinned requirements of one file. It is made anew when it is not complete, or when a tool does
+# not run, for example because the Python that it was made from is gone.
+requirements="$root/deps/requirements-tools.txt"
+tools_venv="$tools_dir/tools-$(digest "$requirements")"
 tools_bin=$(venv_bin "$tools_venv")
+tools_run() {
+  local tool
+  for tool in cmake ninja clang-format clang-tidy; do "$tools_bin/$tool" --version >/dev/null || return 1; done
+}
+if [ ! -f "$tools_venv/.complete" ] || ! tools_run; then
+  say "installing the tools from $(basename "$requirements") into $tools_venv"
+  # When the environment is loaded, $python is the one in the folder that is removed here, so take the one that it was made from, as venv does.
+  base_python=$("$python" -I -c 'import sys; print(sys._base_executable)')
+  rm -rf -- "$tools_venv"
+  # Isolated (-I), as in qt_pin(): with -m too, Python would otherwise put the working folder first on its module path, where a venv.py
+  # or pip.py would run in place of the standard library's venv or the environment's pip.
+  { "$base_python" -I -m venv "$tools_venv" &&
+    "$tools_bin/python" -I -m pip install --quiet --no-input --disable-pip-version-check \
+      --require-hashes --only-binary :all: -r "$requirements" &&
+    tools_run; } || die "installing the tools into $tools_venv failed"
+  touch "$tools_venv/.complete"
+fi
 
 qt_dir=""
 if $want_qt; then
