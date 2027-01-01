@@ -147,9 +147,10 @@ set(python_minimum 3.11)
 bayan_find_python(BAYAN_PYTHON ${python_minimum})
 # That search itself, with stand-ins for Python in two folders on PATH: it takes the first one there, asks no other one, and stops the
 # configuration when that one is too old or does not run, or when there is none. And scripts/dev-setup.sh, which makes the tools folder's
-# Python, has the same minimum and refuses an older PYTHON. The stand-ins are shell scripts, so on Linux and macOS only.
+# Python, has the same minimum and refuses an older PYTHON, fails when the tools cannot be installed, and makes a folder anew whose tools do
+# not run. The stand-ins are shell scripts, so on Linux and macOS only.
 if(NOT CMAKE_HOST_WIN32)
-  foreach(scenario IN ITEMS first too_old missing broken setup_script)
+  foreach(scenario IN ITEMS first too_old missing broken setup_script setup_failure setup_repair)
     add_test(NAME find_python.${scenario}
       COMMAND "${CMAKE_COMMAND}"
         -D "SCENARIO=${scenario}"

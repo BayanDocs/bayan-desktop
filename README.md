@@ -20,7 +20,7 @@ cmake --workflow --preset verify                   # the full verification gate 
 ./build/dev/src/bayan-desktop                      # run the app (on macOS: open build/dev/src/bayan-desktop.app)
 ```
 
-Some tests are written in Python. They run with the first `python3` or `python` on `PATH`, which is the one in the tools folder once the environment is loaded; the script makes it from your own Python, or from the one that the variable `PYTHON` names. Configuring prints its path and version, and stops when it is too old.
+Some tests are written in Python. They run with the first `python3` or `python` on `PATH`, which is the one in the tools folder once the environment is loaded; the script makes it from your own Python, or from the one that the variable `PYTHON` names. Configuring prints its path and version, and stops when it is too old. When the tools stop running, for example because the Python that they were installed with was removed, run the script again: it installs them anew.
 
 What each operating system needs before running the script:
 
