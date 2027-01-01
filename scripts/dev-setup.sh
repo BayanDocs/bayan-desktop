@@ -36,16 +36,15 @@ case "$(uname -s)" in
   *) die "unsupported operating system: $(uname -s)" ;;
 esac
 
-python=${PYTHON:-}
-if [ -z "$python" ]; then
-  for candidate in python3 python; do
-    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
-      python=$candidate
-      break
-    fi
-  done
-fi
-[ -n "$python" ] || die "Python 3.11 or newer is required (set PYTHON to its path)"
+# The Python that PYTHON names, or else python3 or python, whichever is new enough. The tools folder's is made from it, and the build runs
+# its tests with that one (cmake/BayanPython.cmake).
+candidates=(python3 python)
+[ -z "${PYTHON:-}" ] || candidates=("$PYTHON")
+python=""
+for candidate in "${candidates[@]}"; do
+  if "$candidate" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then python=$candidate; break; fi
+done
+[ -n "$python" ] || die "Python 3.11 or newer is required (set PYTHON to its path${PYTHON:+; now it is $PYTHON})"
 
 # Reads one value from deps/qt.json: a top-level key, or a key of this operating system's entry under "hosts". Python runs isolated (-I),
 # here and in digest() below: without the working folder on its module path, where a json.py or hashlib.py at the repository's root, from
